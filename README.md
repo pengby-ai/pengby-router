@@ -203,8 +203,8 @@ The [docs index](docs/README.md) lists every page. The most used:
 
 | Repository | What it is |
 | --- | --- |
-| **[pengby](https://github.com/pengby-ai/pengby)** | The agent, terminal UI, Desktop, server and SDKs. Apache 2.0. |
-| **[pengby-router](https://github.com/pengby-ai/pengby-router)** | This repository: a stateless, OpenAI-compatible model router you can host yourself. MIT. |
+| **[pengby](https://github.com/pengby-ai/pengby)** | Pengby Agent, with Pengby CLI, Pengby Desktop, Pengby for Chrome, the server and the SDKs. Apache 2.0. |
+| **[pengby-router](https://github.com/pengby-ai/pengby-router)** | This repository, Pengby Router: a stateless, OpenAI-compatible model router you can host yourself. MIT. |
 
 [Pengby Cloud](https://pengby.com/product/cloud) is the hosted service at pengby.com. Pengby for
 [iPhone and iPad](https://apps.apple.com/app/haarness/id6824975500) is free on the App Store, and [Android](https://pengby.com/product/android) is coming soon.
