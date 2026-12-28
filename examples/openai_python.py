@@ -1,4 +1,4 @@
-"""Use the official OpenAI Python SDK against Haarness Router."""
+"""Use the official OpenAI Python SDK against Pengby Router."""
 
 import os
 
@@ -6,12 +6,12 @@ from openai import OpenAI
 
 
 client = OpenAI(
-    api_key=os.environ["HAARNESS_ROUTER_KEY"],
-    base_url=os.getenv("HAARNESS_ROUTER_URL", "http://127.0.0.1:8080/v1"),
+    api_key=os.environ["PENGBY_ROUTER_KEY"],
+    base_url=os.getenv("PENGBY_ROUTER_URL", "http://127.0.0.1:8080/v1"),
 )
 
 stream = client.chat.completions.create(
-    model=os.getenv("HAARNESS_MODEL", "fast"),
+    model=os.getenv("PENGBY_MODEL", "fast"),
     messages=[{"role": "user", "content": "Explain bounded backpressure briefly."}],
     stream=True,
     stream_options={"include_usage": True},

@@ -1123,7 +1123,7 @@ mod tests {
     }
 
     #[test]
-    fn preserves_json_schemas_for_haarness_tools_and_structured_output() {
+    fn preserves_json_schemas_for_pengby_tools_and_structured_output() {
         let schema = serde_json::json!({
             "type": "object", "additionalProperties": false,
             "properties": {

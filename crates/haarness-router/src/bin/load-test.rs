@@ -13,7 +13,7 @@ use tokio::sync::Semaphore;
 struct Args {
     #[arg(long, default_value = "http://127.0.0.1:8080/v1/chat/completions")]
     endpoint: String,
-    #[arg(long, env = "HAARNESS_ROUTER_KEY")]
+    #[arg(long, env = "PENGBY_ROUTER_KEY")]
     router_key: String,
     #[arg(long, default_value = "mock/test")]
     model: String,
@@ -31,7 +31,7 @@ struct Args {
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    let args = Args::parse();
+    let args: Args = haarness_router::arguments();
     if !args.endpoint.starts_with("http://127.0.0.1:")
         && !args.endpoint.starts_with("http://localhost:")
         && !args.endpoint.starts_with("http://[::1]:")

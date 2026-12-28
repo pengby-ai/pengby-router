@@ -65,9 +65,7 @@ fn page_loads_nothing_the_policy_forbids_or_from_elsewhere() {
     assert!(!INDEX_HTML.contains(" style="));
     for script in INDEX_HTML.split("<script").skip(1) {
         assert!(
-            script
-                .trim_start()
-                .starts_with("src=\"__HAARNESS_UI_BASE__/"),
+            script.trim_start().starts_with("src=\"__PENGBY_UI_BASE__/"),
             "inline or foreign script: {script:.80}"
         );
     }
@@ -139,7 +137,7 @@ async fn index_and_assets_are_served_under_a_custom_path_with_a_strict_policy() 
     assert!(body.contains("data-ui-base=\"/console\""));
     assert!(body.contains("href=\"/console/assets/app.css\""));
     assert!(body.contains("src=\"/console/assets/app.js\""));
-    assert!(!body.contains("__HAARNESS_UI_BASE__"));
+    assert!(!body.contains("__PENGBY_UI_BASE__"));
 
     for (path, kind) in [
         ("/console/assets/app.css", "text/css"),

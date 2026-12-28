@@ -6,12 +6,12 @@ first_byte_timeout_ms = 120000
 drain_seconds = 30
 
 [auth]
-# Use --require-key to require HAARNESS_ROUTER_KEY instead.
+# Use --require-key to require PENGBY_ROUTER_KEY instead.
 enabled = false
 allow_upstream_key_header = false
 # With authentication on, Prometheus can read /metrics with this token
 # instead of a router key. The token cannot call models.
-# metrics_token_env = "HAARNESS_METRICS_TOKEN"
+# metrics_token_env = "PENGBY_METRICS_TOKEN"
 
 # The Web UI is served by the same process at http://127.0.0.1:8080/ui.
 # Set enabled = false for an API-only deployment. For HTTP Basic protection,
@@ -19,8 +19,8 @@ allow_upstream_key_header = false
 [web_ui]
 enabled = true
 path = "/ui"
-# basic_auth_username_env = "HAARNESS_UI_USERNAME"
-# basic_auth_password_env = "HAARNESS_UI_PASSWORD"
+# basic_auth_username_env = "PENGBY_UI_USERNAME"
+# basic_auth_password_env = "PENGBY_UI_PASSWORD"
 allow_runtime_key_management = true
 max_runtime_keys = 64
 

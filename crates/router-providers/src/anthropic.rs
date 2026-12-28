@@ -720,7 +720,7 @@ fn anthropic_message(message: &Message) -> Result<Value, RouterError> {
 }
 
 /// One assistant turn as Claude wrote it. OpenAI-style clients send a turn's
-/// words and its tool calls as one message or as two in a row (Haarness keeps
+/// words and its tool calls as one message or as two in a row (Pengby keeps
 /// the words before a call as their own message), and Claude's thinking rides
 /// on them as reasoning details. A Claude 5.5 thinking block is bound to
 /// everything before it, so it must come back where it was written: before
@@ -1219,7 +1219,7 @@ mod tests {
 
     #[test]
     fn the_words_before_a_call_go_back_after_the_thinking_claude_wrote_first() {
-        // Haarness sends the words Claude wrote before a call as their own
+        // Pengby sends the words Claude wrote before a call as their own
         // message, and the call with the turn's thinking in the next one.
         // Anthropic joins the two, and thinking that came after the words
         // was refused as written for another conversation.

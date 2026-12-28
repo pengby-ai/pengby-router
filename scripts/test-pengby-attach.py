@@ -1,32 +1,31 @@
 #!/usr/bin/env python3
-"""Opt-in live Haarness attach verification; sends synthetic prompts through the router.
+"""Opt-in live Pengby attach verification; sends synthetic prompts through the router.
 
-Requires the Stackforward credential YAML, a built router and Haarness binary,
-plus tmux. Never prints or writes upstream provider keys. HAARNESS_LIVE_MODELS
+Requires the Stackforward credential YAML, a built router and Pengby binary,
+plus tmux. Never prints or writes upstream provider keys. PENGBY_LIVE_MODELS
 may select a comma-separated subset; omitted means all current default cases.
 """
 import json, os, pathlib, queue, re, secrets, shlex, socket, subprocess, sys, tempfile, threading, time, urllib.request, urllib.error
 
-root = pathlib.Path(tempfile.mkdtemp(prefix='haarness-router-attach-')).resolve()
-repo = pathlib.Path(__file__).resolve().parents[2]
-binary = pathlib.Path(os.environ.get('HAARNESS_BIN', str(repo/'haarness/target/debug/haarness'))).resolve()
-router_repo = repo/'haarness-router'
-secrets_file = os.environ.get('HAARNESS_STACKFORWARD_SECRETS') or sys.exit('Set HAARNESS_STACKFORWARD_SECRETS to the Stackforward credential YAML.')
-router_binary = pathlib.Path(os.environ.get('HAARNESS_ROUTER_BIN', str(router_repo/'target/debug/haarness-router'))).resolve()
+root = pathlib.Path(tempfile.mkdtemp(prefix='pengby-router-attach-')).resolve()
+router_repo = pathlib.Path(__file__).resolve().parents[1]
+binary = pathlib.Path(os.environ.get('PENGBY_BIN', str(router_repo.parent/'pengby/target/debug/pengby'))).resolve()
+secrets_file = os.environ.get('PENGBY_STACKFORWARD_SECRETS') or sys.exit('Set PENGBY_STACKFORWARD_SECRETS to the Stackforward credential YAML.')
+router_binary = pathlib.Path(os.environ.get('PENGBY_ROUTER_BIN', str(router_repo/'target/debug/pengby-router'))).resolve()
 server_workspace = root/'server-workspace'
 client_workspace = root/'client-workspace'
-for p in [server_workspace/'.haarness', client_workspace, root/'client-home', root/'server-home']:
+for p in [server_workspace/'.pengby', client_workspace, root/'client-home', root/'server-home']:
     p.mkdir(parents=True, exist_ok=True)
 (server_workspace/'proof.txt').write_text('The verification marker is cedar-7392.\n')
 router_key, server_token = secrets.token_hex(32), secrets.token_hex(32)
-require_key = os.environ.get('HAARNESS_ROUTER_AUTH') == 'required'
-env = {k:v for k,v in os.environ.items() if not k.startswith(('HAARNESS_', 'OPENAI_', 'ANTHROPIC_', 'GEMINI_', 'GOOGLE_', 'OPENROUTER_'))}
-router_env = {**env, 'HAARNESS_ROUTER_KEY':router_key, 'HAARNESS_UI_USERNAME':'test-admin', 'HAARNESS_UI_PASSWORD':secrets.token_hex(24)}
-server_env = {**env, 'HAARNESS_HOME':str(root/'server-home'), 'HAARNESS_DATA_DIR':str(root/'server-data'), 'HAARNESS_SERVER_TOKEN':server_token}
-client_env = {**env, 'HAARNESS_HOME':str(root/'client-home'), 'HAARNESS_DATA_DIR':str(root/'client-data'), 'HAARNESS_SERVER_TOKEN':server_token}
+require_key = os.environ.get('PENGBY_ROUTER_AUTH') == 'required'
+env = {k:v for k,v in os.environ.items() if not k.startswith(('PENGBY_', 'HAARNESS_', 'OPENAI_', 'ANTHROPIC_', 'GEMINI_', 'GOOGLE_', 'OPENROUTER_'))}
+router_env = {**env, 'PENGBY_ROUTER_KEY':router_key, 'PENGBY_UI_USERNAME':'test-admin', 'PENGBY_UI_PASSWORD':secrets.token_hex(24)}
+server_env = {**env, 'PENGBY_HOME':str(root/'server-home'), 'PENGBY_DATA_DIR':str(root/'server-data'), 'PENGBY_SERVER_TOKEN':server_token}
+client_env = {**env, 'PENGBY_HOME':str(root/'client-home'), 'PENGBY_DATA_DIR':str(root/'client-data'), 'PENGBY_SERVER_TOKEN':server_token}
 sock=socket.socket(); sock.bind(('127.0.0.1',0)); port=sock.getsockname()[1]; sock.close()
 router_url = f'http://127.0.0.1:{port}'
-(server_workspace/'.haarness/config.toml').write_text(f'''[defaults]
+(server_workspace/'.pengby/config.toml').write_text(f'''[defaults]
 provider = "router"
 model = "openai/gpt-5-nano"
 [permissions]
@@ -69,9 +68,9 @@ def start_tui(thread_id):
     # session environment, never provider credentials or command arguments.
     args=[str(binary),'--workspace',str(client_workspace),'--session',thread_id,'attach',url]
     tmux('new-session','-d','-x','155','-y','42','-s',session,'/bin/sh')
-    tmux('set-environment','-t',session,'HAARNESS_SERVER_TOKEN',server_token)
-    tmux('set-environment','-t',session,'HAARNESS_DATA_DIR',client_env['HAARNESS_DATA_DIR'])
-    tmux('set-environment','-t',session,'HAARNESS_HOME',client_env['HAARNESS_HOME'])
+    tmux('set-environment','-t',session,'PENGBY_SERVER_TOKEN',server_token)
+    tmux('set-environment','-t',session,'PENGBY_DATA_DIR',client_env['PENGBY_DATA_DIR'])
+    tmux('set-environment','-t',session,'PENGBY_HOME',client_env['PENGBY_HOME'])
     tmux('respawn-pane','-k','-t',session+':0.0',shlex.join(args))
 try:
     log=(root/'router.log').open('w');logs.append(log)
@@ -92,13 +91,13 @@ try:
     processes.append(server);ready=queue.Queue()
     def reader():
         for line in server.stdout:
-            m=re.search(r'Haarness server listening on (http://\S+)',line)
+            m=re.search(r'(?:Pengby|Haarness) server listening on (http://\S+)',line)
             if m:ready.put(m[1])
         ready.put(None)
     threading.Thread(target=reader,daemon=True).start()
-    url=ready.get(timeout=90);assert url,'Haarness startup'
+    url=ready.get(timeout=90);assert url,'Pengby startup'
     assert api('/v1/info')['workspace']==str(server_workspace)
-    connect={'action':'router_connect','url':router_url,'label':'Haarness Router'}
+    connect={'action':'router_connect','url':router_url,'label':'Pengby Router'}
     result=api('/v1/manage/providers',connect)
     if require_key:
         assert any(field['key']=='key' and field['secret'] for field in result['fields'])
@@ -113,13 +112,13 @@ try:
     expected={m['id'] for m in models['data']}
     actual={m['id'] for m in provider['models']}
     print('Catalog difference:', sorted(expected-actual), sorted(actual-expected), flush=True)
-    (root/'haarness-router-catalog.json').write_text(json.dumps(provider,indent=2))
+    (root/'pengby-router-catalog.json').write_text(json.dumps(provider,indent=2))
     assert {'openai/gpt-6-astra','openai/gpt-5.6-sol','anthropic/claude-fable-5-1','gemini/gemini-3.8-flash'} <= actual
-    (root/'haarness-router-catalog.json').write_text(json.dumps(provider,indent=2))
-    check('Haarness discovers current router models and aliases through the saved server connection')
+    (root/'pengby-router-catalog.json').write_text(json.dumps(provider,indent=2))
+    check('Pengby discovers current router models and aliases through the saved server connection')
     successful=[]
     defaults='openai/gpt-6-astra,openai/gpt-5.6-sol,openai/gpt-5.6-terra,openai/gpt-5.6-luna,anthropic/claude-fable-5-1,anthropic/claude-opus-5,anthropic/claude-sonnet-5,gemini/gemini-3.8-flash,fast'
-    for model in os.environ.get('HAARNESS_LIVE_MODELS', defaults).split(','):
+    for model in os.environ.get('PENGBY_LIVE_MODELS', defaults).split(','):
         title='Router live '+model
         p=run([str(binary),'--workspace',str(client_workspace),'run','--attach',url,'--provider','router','--model','router/'+model,'--title',title,'Read proof.txt using the read tool. Reply with exactly the verification marker from the file. Do not use other tools.'])
         slug=model.replace('/','_')
@@ -161,8 +160,8 @@ try:
     (root/'tui-reattached.txt').write_text(capture())
     check('TUI detach leaves both servers alive and reattach restores live response')
     send('/providers')
-    until(lambda:'Connect Haarness Router' in capture(),'TUI providers integration entry')
-    send('Connect Haarness Router')
+    until(lambda:'Connect Pengby Router' in capture(),'TUI providers integration entry')
+    send('Connect Pengby Router')
     until(lambda:'Router address' in capture(),'TUI router address form')
     send('Router address')
     send(router_url)
@@ -177,7 +176,7 @@ try:
     until(lambda:any(p['id']=='router_2' for p in api('/v1/providers/refresh',{})),'TUI router hot reload')
     check('real tmux TUI connects a second self-hosted router with '+('key challenge' if require_key else 'address only'))
     (root/'final-items.json').write_text(json.dumps(api('/v1/threads/'+thread_id+'/items'),indent=2))
-    cli_env={**env,'HAARNESS_HOME':str(root/'cli-setup-home'),'HAARNESS_DATA_DIR':str(root/'cli-setup-data')}
+    cli_env={**env,'PENGBY_HOME':str(root/'cli-setup-home'),'PENGBY_DATA_DIR':str(root/'cli-setup-data')}
     args=[str(binary),'--workspace',str(client_workspace),'provider','connect-router',router_url,'--name','CLI router']
     if require_key:args.append('--key-stdin')
     p=subprocess.run(args,env=cli_env,input=router_key+'\n' if require_key else '',text=True,capture_output=True,timeout=60)

@@ -19,7 +19,9 @@ use crate::AppState;
 const INDEX_HTML: &str = include_str!("../assets/index.html");
 const APP_CSS: &str = include_str!("../assets/app.css");
 const APP_JS: &str = include_str!("../assets/app.js");
-const UI_MARKER_HEADER: &str = "x-haarness-ui";
+/// What the dashboard's own requests carry, which a page of another site cannot
+/// add. A dashboard still open from an earlier version sends the second.
+const UI_MARKER_HEADERS: [&str; 2] = ["x-pengby-ui", "x-haarness-ui"];
 
 #[derive(Clone)]
 pub(super) struct UiState {
@@ -49,18 +51,20 @@ impl UiState {
             &config.basic_auth_password_env,
         ) {
             (Some(username_environment), Some(password_environment)) => {
-                let username = std::env::var(username_environment).map_err(|_| {
-                    RouterError::invalid(
-                        "web UI Basic authentication username is unavailable",
-                        "web_ui.basic_auth_username_env",
-                    )
-                })?;
-                let password = std::env::var(password_environment).map_err(|_| {
-                    RouterError::invalid(
-                        "web UI Basic authentication password is unavailable",
-                        "web_ui.basic_auth_password_env",
-                    )
-                })?;
+                let username =
+                    router_core::environment::text(username_environment).map_err(|_| {
+                        RouterError::invalid(
+                            "web UI Basic authentication username is unavailable",
+                            "web_ui.basic_auth_username_env",
+                        )
+                    })?;
+                let password =
+                    router_core::environment::text(password_environment).map_err(|_| {
+                        RouterError::invalid(
+                            "web UI Basic authentication password is unavailable",
+                            "web_ui.basic_auth_password_env",
+                        )
+                    })?;
                 if username.is_empty() || password.is_empty() {
                     return Err(RouterError::invalid(
                         "web UI Basic authentication credentials cannot be empty",
@@ -151,7 +155,7 @@ async fn index(State(state): State<AppState>, headers: HeaderMap) -> Response {
     if let Some(response) = state.ui.authorization_failure(&headers) {
         return response;
     }
-    let html = INDEX_HTML.replace("__HAARNESS_UI_BASE__", &state.ui.config.path);
+    let html = INDEX_HTML.replace("__PENGBY_UI_BASE__", &state.ui.config.path);
     secured_response(StatusCode::OK, "text/html; charset=utf-8", html, true)
 }
 
@@ -387,11 +391,10 @@ fn admin_write_failure(state: &AppState, headers: &HeaderMap) -> Option<Response
             "key_management_disabled",
         ));
     }
-    if headers
-        .get(UI_MARKER_HEADER)
-        .and_then(|value| value.to_str().ok())
-        != Some("1")
-    {
+    let marked = UI_MARKER_HEADERS
+        .iter()
+        .any(|name| headers.get(*name).is_some_and(|value| value == "1"));
+    if !marked {
         return Some(ui_error(
             StatusCode::FORBIDDEN,
             "missing same-origin UI request marker",
@@ -414,7 +417,7 @@ fn basic_challenge() -> Response {
     );
     response.headers_mut().insert(
         header::WWW_AUTHENTICATE,
-        HeaderValue::from_static("Basic realm=\"Haarness Router\", charset=\"UTF-8\""),
+        HeaderValue::from_static("Basic realm=\"Pengby Router\", charset=\"UTF-8\""),
     );
     response
 }

@@ -1,5 +1,5 @@
 # The deterministic suite of docs/testing.md, minus the release build and the advisory/licence checks.
-# Clippy runs with the workspace's pedantic lints, so a lint regression fails here instead of in haarness-cloud.
+# Clippy runs with the workspace's pedantic lints, so a lint regression fails here instead of in pengby-cloud.
 name: ci
 
 on:

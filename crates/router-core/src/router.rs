@@ -191,7 +191,7 @@ impl Router {
             .iter()
             .filter_map(|(provider, definition)| {
                 definition.api_key_env.as_ref().map(|environment| {
-                    std::env::var(environment)
+                    crate::environment::text(environment)
                         .map(|value| (provider.clone(), SecretString::from(value)))
                         .map_err(|_| {
                             RouterError::invalid(
@@ -899,7 +899,7 @@ impl AuthStore {
             .iter()
             .filter(|_| authentication_required)
         {
-            let key = std::env::var(name).map_err(|_| {
+            let key = crate::environment::text(name).map_err(|_| {
                 RouterError::invalid(
                     format!("required secret environment variable {name} is not set"),
                     "auth.router_key_envs",
@@ -914,7 +914,7 @@ impl AuthStore {
             .filter(|_| authentication_required)
         {
             Some(name) => {
-                let token = std::env::var(name).map_err(|_| {
+                let token = crate::environment::text(name).map_err(|_| {
                     RouterError::invalid(
                         format!("required secret environment variable {name} is not set"),
                         "auth.metrics_token_env",

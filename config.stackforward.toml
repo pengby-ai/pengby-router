@@ -13,8 +13,8 @@ allow_upstream_key_header = true
 [web_ui]
 enabled = true
 path = "/ui"
-basic_auth_username_env = "HAARNESS_UI_USERNAME"
-basic_auth_password_env = "HAARNESS_UI_PASSWORD"
+basic_auth_username_env = "PENGBY_UI_USERNAME"
+basic_auth_password_env = "PENGBY_UI_PASSWORD"
 allow_runtime_key_management = true
 max_runtime_keys = 64
 

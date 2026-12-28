@@ -1,11 +1,12 @@
 "use strict";
 
-// Haarness Router dashboard. Plain DOM, no dependencies: the router embeds this file and serves it with a
+// Pengby Router dashboard. Plain DOM, no dependencies: the router embeds this file and serves it with a
 // strict Content-Security-Policy, so everything here is same-origin and nothing is inlined into the page.
 (() => {
   const root = document.documentElement;
   const BASE = root.dataset.uiBase || "/ui";
   const SVG = "http://www.w3.org/2000/svg";
+  // What a browser has saved keeps the names it was saved under, from when this was Haarness Router.
   const THEME_KEY = "haarness.theme";
   const ROUTER_KEY = "haarness.routerKey";
   const ROUTER_KEY_ID = "haarness.routerKeyId";
@@ -368,7 +369,7 @@
       else link.removeAttribute("aria-current");
     }
     byId("main").classList.toggle("is-playground", view === "playground");
-    document.title = view === "overview" ? "Haarness Router" : `${VIEWS[view]} · Haarness Router`;
+    document.title = view === "overview" ? "Pengby Router" : `${VIEWS[view]} · Pengby Router`;
     closeNav();
     if (changed) window.scrollTo(0, 0);
     if (view === "keys") loadKeys();
@@ -636,15 +637,15 @@
     return {
       haarness: {
         code: required
-          ? `printf '%s' "$HAARNESS_ROUTER_KEY" | haarness provider connect-router ${base} --key-stdin`
-          : `haarness provider connect-router ${base}`,
+          ? `printf '%s' "$PENGBY_ROUTER_KEY" | pengby provider connect-router ${base} --key-stdin`
+          : `pengby provider connect-router ${base}`,
         hint: required
-          ? "Adds this router to Haarness as a model provider, reading its key from standard input."
-          : "Adds this router to Haarness as a model provider, with its aliases in the model picker.",
+          ? "Adds this router to Pengby as a model provider, reading its key from standard input."
+          : "Adds this router to Pengby as a model provider, with its aliases in the model picker.",
       },
       python: {
         code: required
-          ? `import os\nfrom openai import OpenAI\n\nclient = OpenAI(base_url="${base}/v1", api_key=os.environ["HAARNESS_ROUTER_KEY"])`
+          ? `import os\nfrom openai import OpenAI\n\nclient = OpenAI(base_url="${base}/v1", api_key=os.environ["PENGBY_ROUTER_KEY"])`
           : `from openai import OpenAI\n\nclient = OpenAI(base_url="${base}/v1", api_key="unused")`,
         hint: required
           ? "Any OpenAI-compatible SDK takes the same base URL and a router key."
@@ -653,7 +654,7 @@
       curl: {
         code: [
           `curl ${base}/v1/chat/completions \\`,
-          ...(required ? ['  -H "Authorization: Bearer $HAARNESS_ROUTER_KEY" \\'] : []),
+          ...(required ? ['  -H "Authorization: Bearer $PENGBY_ROUTER_KEY" \\'] : []),
           '  -H "Content-Type: application/json" \\',
           `  -d '${body}'`,
         ].join("\n"),
@@ -1056,7 +1057,7 @@
     try {
       const created = await uiApi("/api/keys", {
         method: "POST",
-        headers: { "content-type": "application/json", "x-haarness-ui": "1" },
+        headers: { "content-type": "application/json", "x-pengby-ui": "1" },
         body: JSON.stringify({ label: "Dashboard" }),
       });
       setRouterKey(created.secret, created.id);
@@ -1440,7 +1441,7 @@
   async function revokeKey(key, row, trigger) {
     trigger.disabled = true;
     try {
-      await uiApi(`/api/keys/${encodeURIComponent(key.id)}`, { method: "DELETE", headers: { "x-haarness-ui": "1" } });
+      await uiApi(`/api/keys/${encodeURIComponent(key.id)}`, { method: "DELETE", headers: { "x-pengby-ui": "1" } });
       state.pendingRevoke = "";
       const wasThisTab = session.get(ROUTER_KEY_ID) === key.id;
       row.classList.add("row-leave");
@@ -1491,7 +1492,7 @@
       try {
         const created = await uiApi("/api/keys", {
           method: "POST",
-          headers: { "content-type": "application/json", "x-haarness-ui": "1" },
+          headers: { "content-type": "application/json", "x-pengby-ui": "1" },
           body: JSON.stringify({ label }),
         });
         secret = created.secret;
@@ -2329,10 +2330,10 @@
         if (error.name === "AbortError") throw error;
         throw new RequestError("The router isn’t reachable.", 0, "network");
       }
-      const provider = response.headers.get("x-haarness-provider");
-      const model = response.headers.get("x-haarness-model");
+      const provider = response.headers.get("x-pengby-provider");
+      const model = response.headers.get("x-pengby-model");
       if (provider && model) turn.route = `${provider}/${model}`;
-      turn.attempts = Number(response.headers.get("x-haarness-attempts")) || 1;
+      turn.attempts = Number(response.headers.get("x-pengby-attempts")) || 1;
       if (!response.ok) throw failure(response.status, await readPayload(response));
       if (request.stream) await readStream(response, turn);
       else applyCompletion(await response.json(), turn);

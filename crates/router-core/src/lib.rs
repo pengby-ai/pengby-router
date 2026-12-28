@@ -2,6 +2,7 @@ mod capabilities;
 mod circuit;
 mod config;
 pub mod detail;
+pub mod environment;
 mod error;
 mod observability;
 mod router;

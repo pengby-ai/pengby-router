@@ -1,4 +1,4 @@
-/* Haarness Router dashboard. The colour roles are Haarness's own: dark first, the explicit light choice, and
+/* Pengby Router dashboard. The colour roles are Pengby's own: dark first, the explicit light choice, and
    light again when the system asks for it and no choice was made. */
 :root {
   --sans: -apple-system, BlinkMacSystemFont, "Segoe UI Variable Text", "Segoe UI", Inter, Roboto, "Helvetica Neue", Arial, sans-serif;
@@ -580,8 +580,8 @@ input[type="search"]::-webkit-search-cancel-button {
 
 .wordmark {
   position: relative;
-  top: 0.07em;
-  height: 0.835em;
+  top: 0.22em;
+  height: 1.12em;
   width: auto;
   flex: none;
 }

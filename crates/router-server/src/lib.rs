@@ -761,9 +761,14 @@ fn add_route_headers(
 ) {
     let headers = response.headers_mut();
     insert_header(headers, "x-request-id", request_id);
+    let attempts = attempts.to_string();
+    insert_header(headers, "x-pengby-provider", provider);
+    insert_header(headers, "x-pengby-model", model);
+    insert_header(headers, "x-pengby-attempts", &attempts);
+    // Their former names, for whatever reads those.
     insert_header(headers, "x-haarness-provider", provider);
     insert_header(headers, "x-haarness-model", model);
-    insert_header(headers, "x-haarness-attempts", &attempts.to_string());
+    insert_header(headers, "x-haarness-attempts", &attempts);
 }
 
 fn insert_header(headers: &mut HeaderMap, name: &'static str, value: &str) {

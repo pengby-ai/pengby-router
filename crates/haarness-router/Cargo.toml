@@ -4,6 +4,19 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+default-run = "pengby-router"
+
+[lib]
+doctest = false
+
+[[bin]]
+name = "pengby-router"
+path = "src/main.rs"
+
+# The name the program had, for whatever still starts or ships it.
+[[bin]]
+name = "haarness-router"
+path = "src/former.rs"
 
 [dependencies]
 anyhow.workspace = true

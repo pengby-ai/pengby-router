@@ -4,15 +4,16 @@ set -euo pipefail
 script_dir="${0:A:h}"
 router_root="${script_dir:h}"
 local_env="${router_root}/.env"
-secrets_file="${HAARNESS_STACKFORWARD_SECRETS:-}"
-router_config="${HAARNESS_ROUTER_CONFIG:-${router_root}/config.stackforward.toml}"
-router_profile="${HAARNESS_ROUTER_PROFILE:-release}"
+# A setting made under its former name, HAARNESS_…, counts where the new one has no value.
+secrets_file="${PENGBY_STACKFORWARD_SECRETS:-${HAARNESS_STACKFORWARD_SECRETS:-}}"
+router_config="${PENGBY_ROUTER_CONFIG:-${HAARNESS_ROUTER_CONFIG:-${router_root}/config.stackforward.toml}}"
+router_profile="${PENGBY_ROUTER_PROFILE:-${HAARNESS_ROUTER_PROFILE:-release}}"
 case "${router_profile}" in
   dev) profile_directory="debug" ;;
   release|debugger) profile_directory="${router_profile}" ;;
-  *) echo "HAARNESS_ROUTER_PROFILE must be dev, release, or debugger" >&2; exit 2 ;;
+  *) echo "PENGBY_ROUTER_PROFILE must be dev, release, or debugger" >&2; exit 2 ;;
 esac
-router_binary="${router_root}/target/${profile_directory}/haarness-router"
+router_binary="${router_root}/target/${profile_directory}/pengby-router"
 
 umask 077
 ruby -rsecurerandom -e '
@@ -20,41 +21,48 @@ ruby -rsecurerandom -e '
   existing = File.file?(path) ? File.readlines(path, chomp: true) : []
   names = existing.map { |line| line.split("=", 2).first unless line.start_with?("#") }.compact
   additions = {
-    "HAARNESS_ROUTER_KEY" => SecureRandom.hex(32),
-    "HAARNESS_UI_USERNAME" => "admin",
-    "HAARNESS_UI_PASSWORD" => SecureRandom.hex(24),
-  }.reject { |name, _| names.include?(name) }
+    "ROUTER_KEY" => SecureRandom.hex(32),
+    "UI_USERNAME" => "admin",
+    "UI_PASSWORD" => SecureRandom.hex(24),
+  }.reject { |name, _| names.include?("PENGBY_#{name}") || names.include?("HAARNESS_#{name}") }
   unless additions.empty?
     File.open(path, File::WRONLY | File::CREAT | File::APPEND, 0o600) do |file|
-      additions.each { |name, value| file.puts("#{name}=#{value}") }
+      additions.each { |name, value| file.puts("PENGBY_#{name}=#{value}") }
     end
   end
   File.chmod(0o600, path)
 ' "${local_env}"
 
+# Exports PENGBY_<name>: the value the environment has under either name, else the one in .env.
 load_local_default() {
-  local name="$1"
-  local line
-  if (( ${+parameters[$name]} )); then
-    if [[ -n "${(P)name}" ]]; then
-      return
-    fi
+  local name value
+  for name in "PENGBY_$1" "HAARNESS_$1"; do
+    value="${(P)name:-}"
+    [[ -n "${value}" ]] && break
+  done
+  if [[ -z "${value}" ]]; then
+    for name in "PENGBY_$1" "HAARNESS_$1"; do
+      value="$(grep -E "^${name}=" "${local_env}" | tail -n 1 | cut -d= -f2-)" || true
+      [[ -n "${value}" ]] && break
+    done
   fi
-  line="$(grep -E "^${name}=" "${local_env}" | tail -n 1)"
-  export "${name}=${line#*=}"
+  export "PENGBY_$1=${value}"
 }
 
-load_local_default HAARNESS_ROUTER_KEY
-load_local_default HAARNESS_UI_USERNAME
-load_local_default HAARNESS_UI_PASSWORD
+load_local_default ROUTER_KEY
+load_local_default UI_USERNAME
+load_local_default UI_PASSWORD
 
 echo "Local router and Web UI credentials are available in ${local_env} (mode 0600)."
 
 if [[ -z "${secrets_file}" ]]; then
-  secrets_file="$(grep -E '^HAARNESS_STACKFORWARD_SECRETS=' "${local_env}" | tail -n 1 | cut -d= -f2-)" || true
+  for name in PENGBY_STACKFORWARD_SECRETS HAARNESS_STACKFORWARD_SECRETS; do
+    secrets_file="$(grep -E "^${name}=" "${local_env}" | tail -n 1 | cut -d= -f2-)" || true
+    [[ -n "${secrets_file}" ]] && break
+  done
 fi
 if [[ -z "${secrets_file}" ]]; then
-  echo "Set HAARNESS_STACKFORWARD_SECRETS, here or in ${local_env}, to the Stackforward secret YAML." >&2
+  echo "Set PENGBY_STACKFORWARD_SECRETS, here or in ${local_env}, to the Stackforward secret YAML." >&2
   exit 1
 fi
 if [[ ! -r "${secrets_file}" ]]; then
@@ -63,7 +71,7 @@ if [[ ! -r "${secrets_file}" ]]; then
 fi
 
 cd "${router_root}"
-cargo build --profile "${router_profile}" --bin haarness-router --quiet
+cargo build --profile "${router_profile}" --bin pengby-router --quiet
 exec ruby "${script_dir}/run-stackforward.rb" \
   "${secrets_file}" \
   "${router_binary}" \

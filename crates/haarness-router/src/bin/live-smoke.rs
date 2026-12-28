@@ -41,7 +41,7 @@ enum Feature {
 #[command(about = "Run capped live OpenAI, Anthropic, and Gemini smoke tests")]
 struct Args {
     /// The maintainers' credential YAML; not needed with `--keys-from-env`.
-    #[arg(long, env = "HAARNESS_STACKFORWARD_SECRETS")]
+    #[arg(long, env = "PENGBY_STACKFORWARD_SECRETS")]
     stackforward_secrets: Option<PathBuf>,
     /// Read the keys from `OPENAI_API_KEY`, `ANTHROPIC_API_KEY` and
     /// `GEMINI_API_KEY` (or `GOOGLE_API_KEY`) instead of the credential YAML.
@@ -59,17 +59,17 @@ struct Args {
     only_feature: Option<Feature>,
     #[arg(long, default_value_t = 20)]
     max_requests: usize,
-    #[arg(long, env = "HAARNESS_E2E_OPENAI_MODEL", default_value = "gpt-5-nano")]
+    #[arg(long, env = "PENGBY_E2E_OPENAI_MODEL", default_value = "gpt-5-nano")]
     openai_model: String,
     #[arg(
         long,
-        env = "HAARNESS_E2E_ANTHROPIC_MODEL",
+        env = "PENGBY_E2E_ANTHROPIC_MODEL",
         default_value = "claude-haiku-4-5-20251001"
     )]
     anthropic_model: String,
     #[arg(
         long,
-        env = "HAARNESS_E2E_GEMINI_MODEL",
+        env = "PENGBY_E2E_GEMINI_MODEL",
         default_value = "gemini-3.5-flash-lite"
     )]
     gemini_model: String,
@@ -102,7 +102,7 @@ impl Budget {
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    let args = Args::parse();
+    let args: Args = haarness_router::arguments();
     if args.max_requests == 0 || args.max_requests > HARD_MAX_REQUESTS {
         bail!("--max-requests must be between 1 and {HARD_MAX_REQUESTS}");
     }
@@ -110,7 +110,7 @@ async fn main() -> Result<()> {
         environment_secrets(args.only.as_deref())?
     } else {
         let path = args.stackforward_secrets.as_ref().context(
-            "pass --stackforward-secrets or set HAARNESS_STACKFORWARD_SECRETS, or use --keys-from-env",
+            "pass --stackforward-secrets or set PENGBY_STACKFORWARD_SECRETS, or use --keys-from-env",
         )?;
         let raw = std::fs::read_to_string(path)
             .with_context(|| format!("failed to read {}", path.display()))?;

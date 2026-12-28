@@ -832,7 +832,7 @@ fn config_override_error(message: impl Into<String>) -> RouterError {
 }
 
 fn require_environment(name: &str, param: &str) -> Result<(), RouterError> {
-    if name.is_empty() || std::env::var_os(name).is_none() {
+    if name.is_empty() || crate::environment::variable(name).is_none() {
         return Err(RouterError::invalid(
             format!("required secret environment variable {name} is not set"),
             param,
@@ -1067,7 +1067,7 @@ mod tests {
     fn auth_is_optional_but_existing_key_lists_stay_protected() {
         for auth in [
             serde_json::json!({}),
-            serde_json::json!({"enabled":false,"router_key_envs":["HAARNESS_MISSING_UNUSED_ROUTER_KEY"]}),
+            serde_json::json!({"enabled":false,"router_key_envs":["PENGBY_MISSING_UNUSED_ROUTER_KEY"]}),
         ] {
             let config: AppConfig =
                 serde_json::from_value(serde_json::json!({"auth":auth,"providers":{}})).unwrap();
@@ -1084,7 +1084,7 @@ mod tests {
         assert!(!no_section.auth.requires_key());
         for auth in [
             serde_json::json!({"enabled":true}),
-            serde_json::json!({"router_key_envs":["HAARNESS_MISSING_REQUIRED_ROUTER_KEY"]}),
+            serde_json::json!({"router_key_envs":["PENGBY_MISSING_REQUIRED_ROUTER_KEY"]}),
         ] {
             let config: AppConfig =
                 serde_json::from_value(serde_json::json!({"auth":auth,"providers":{}})).unwrap();
@@ -1102,7 +1102,7 @@ mod tests {
                 "auth": {
                     "enabled": enabled,
                     "router_key_envs": ["PATH"],
-                    "metrics_token_env": "HAARNESS_MISSING_METRICS_TOKEN"
+                    "metrics_token_env": "PENGBY_MISSING_METRICS_TOKEN"
                 },
                 "providers": {}
             }))

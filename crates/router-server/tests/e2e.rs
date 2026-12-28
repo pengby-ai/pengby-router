@@ -327,7 +327,13 @@ async fn keeps_router_and_upstream_credentials_separate() {
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::OK);
-    assert_eq!(response.headers()["x-haarness-provider"], "mock");
+    // Under the names of today and the ones from when this was Haarness Router.
+    for name in ["pengby", "haarness"] {
+        let header = |what: &str| &response.headers()[format!("x-{name}-{what}")];
+        assert_eq!(header("provider"), "mock");
+        assert_eq!(header("model"), "test-model");
+        assert_eq!(header("attempts"), "1");
+    }
     let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
     let response: serde_json::Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(response["choices"][0]["message"]["content"], "hello");
@@ -471,7 +477,7 @@ async fn native_anthropic_contract_is_isolated_behind_canonical_events() {
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::OK);
-    assert_eq!(response.headers()["x-haarness-provider"], "anthropic");
+    assert_eq!(response.headers()["x-pengby-provider"], "anthropic");
     let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
     let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(body["choices"][0]["message"]["content"], "claude");
@@ -591,7 +597,7 @@ async fn anthropic_app(
     (app, state)
 }
 
-/// A chat as Haarness sends it after Claude thought, said what it would do
+/// A chat as Pengby sends it after Claude thought, said what it would do
 /// and called a tool: the words and the call as two assistant messages, the
 /// thinking on the call.
 fn chat_after_a_call(model: &str) -> serde_json::Value {
@@ -770,7 +776,7 @@ async fn native_gemini_contract_is_isolated_behind_canonical_events() {
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::OK);
-    assert_eq!(response.headers()["x-haarness-provider"], "gemini");
+    assert_eq!(response.headers()["x-pengby-provider"], "gemini");
     let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
     let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(body["choices"][0]["message"]["content"], "gemini");
@@ -954,8 +960,8 @@ async fn alias_falls_back_on_explicit_retryable_status() {
 
     let response = app.oneshot(chat_request("fast", None)).await.unwrap();
     assert_eq!(response.status(), StatusCode::OK);
-    assert_eq!(response.headers()["x-haarness-provider"], "second");
-    assert_eq!(response.headers()["x-haarness-attempts"], "2");
+    assert_eq!(response.headers()["x-pengby-provider"], "second");
+    assert_eq!(response.headers()["x-pengby-attempts"], "2");
     assert_eq!(first_auth.lock().unwrap().len(), 1);
     assert_eq!(second_auth.lock().unwrap().len(), 1);
 }
@@ -1250,7 +1256,7 @@ async fn web_ui_manages_ephemeral_router_keys_without_disclosing_them() {
     assert!(
         String::from_utf8(index.to_vec())
             .unwrap()
-            .contains("Haarness Router")
+            .contains("Pengby Router")
     );
 
     let overview = app
@@ -1289,7 +1295,7 @@ async fn web_ui_manages_ephemeral_router_keys_without_disclosing_them() {
                 .method("POST")
                 .uri("/ui/api/keys")
                 .header(header::CONTENT_TYPE, "application/json")
-                .header("x-haarness-ui", "1")
+                .header("x-pengby-ui", "1")
                 .body(Body::from(r#"{"label":"SDK test"}"#))
                 .unwrap(),
         )
@@ -1336,6 +1342,7 @@ async fn web_ui_manages_ephemeral_router_keys_without_disclosing_them() {
             Request::builder()
                 .method("DELETE")
                 .uri(format!("/ui/api/keys/{id}"))
+                // As a dashboard left open since before an update sends it.
                 .header("x-haarness-ui", "1")
                 .body(Body::empty())
                 .unwrap(),
@@ -1391,9 +1398,9 @@ async fn web_ui_path_is_configurable_and_can_be_disabled() {
     let mut disabled_config = config(BTreeMap::from([("mock".into(), provider(base_url))]));
     disabled_config.web_ui.enabled = false;
     disabled_config.web_ui.basic_auth_username_env =
-        Some("HAARNESS_ABSENT_UI_USERNAME_REGRESSION".into());
+        Some("PENGBY_ABSENT_UI_USERNAME_REGRESSION".into());
     disabled_config.web_ui.basic_auth_password_env =
-        Some("HAARNESS_ABSENT_UI_PASSWORD_REGRESSION".into());
+        Some("PENGBY_ABSENT_UI_PASSWORD_REGRESSION".into());
     let adapters = router_providers::build_adapters(&disabled_config).unwrap();
     let router = Router::with_provider_keys(disabled_config, adapters, HashMap::new()).unwrap();
     let disabled_app = router_server::app(router_server::AppState::new(
@@ -2241,7 +2248,7 @@ async fn a_file_configuration_keeps_unknown_providers_and_reports_its_path() {
     let router = Router::with_provider_keys(config, adapters, HashMap::new()).unwrap();
     let app = router_server::app(
         router_server::AppState::new(router, AuthStore::from_keys(["router-secret"], false))
-            .with_config_source(ConfigSource::File("/etc/haarness/router.toml".into())),
+            .with_config_source(ConfigSource::File("/etc/pengby/router.toml".into())),
     );
     let overview = app
         .clone()
@@ -2255,7 +2262,7 @@ async fn a_file_configuration_keeps_unknown_providers_and_reports_its_path() {
         .unwrap();
     let overview = body_json(overview).await;
     assert_eq!(overview["config"]["source"], "file");
-    assert_eq!(overview["config"]["path"], "/etc/haarness/router.toml");
+    assert_eq!(overview["config"]["path"], "/etc/pengby/router.toml");
 
     // A file that leaves a provider out is answered as before.
     let response = app
