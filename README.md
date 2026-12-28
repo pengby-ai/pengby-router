@@ -1,14 +1,14 @@
 <p align="center">
-  <a href="https://haarness.ai">
+  <a href="https://pengby.com">
     <picture>
       <source media="(prefers-color-scheme: dark)" srcset=".github/assets/banner-dark.png">
-      <img alt="Haarness Router — one endpoint, every model provider." src=".github/assets/banner-light.png" width="100%">
+      <img alt="Pengby Router — one endpoint, every model provider." src=".github/assets/banner-light.png" width="100%">
     </picture>
   </a>
 </p>
 
 <p align="center">
-  <a href="#quick-start"><b>Quick start</b></a>&nbsp;&nbsp;·&nbsp;&nbsp;<a href="docs/README.md"><b>Docs</b></a>&nbsp;&nbsp;·&nbsp;&nbsp;<a href="docs/configuration.md"><b>Configuration</b></a>&nbsp;&nbsp;·&nbsp;&nbsp;<a href="docs/security.md"><b>Security model</b></a>&nbsp;&nbsp;·&nbsp;&nbsp;<a href="docs/haarness.md"><b>Use with Haarness</b></a>&nbsp;&nbsp;·&nbsp;&nbsp;<a href="https://haarness.ai"><b>haarness.ai</b></a>
+  <a href="#quick-start"><b>Quick start</b></a>&nbsp;&nbsp;·&nbsp;&nbsp;<a href="docs/README.md"><b>Docs</b></a>&nbsp;&nbsp;·&nbsp;&nbsp;<a href="docs/configuration.md"><b>Configuration</b></a>&nbsp;&nbsp;·&nbsp;&nbsp;<a href="docs/security.md"><b>Security model</b></a>&nbsp;&nbsp;·&nbsp;&nbsp;<a href="docs/pengby.md"><b>Use with Pengby</b></a>&nbsp;&nbsp;·&nbsp;&nbsp;<a href="https://pengby.com"><b>pengby.com</b></a>
 </p>
 
 <p align="center">
@@ -17,7 +17,7 @@
   <img alt="OpenAI-compatible API" src="https://img.shields.io/badge/API-OpenAI--compatible-eae5dd?style=flat-square&labelColor=232120">
 </p>
 
-**Haarness Router is one OpenAI-compatible endpoint in front of every model provider you use.** Point any
+**Pengby Router is one OpenAI-compatible endpoint in front of every model provider you use.** Point any
 OpenAI SDK at it and call OpenAI, Anthropic, Gemini (or Vertex AI), Amazon Bedrock, Groq, Mistral, xAI,
 DeepSeek, Together, Fireworks, Z.ai or any OpenAI-compatible server by name, with aliases and fallback between
 them. It is a single stateless Rust binary with a built-in dashboard, and it deliberately has **no billing,
@@ -26,11 +26,11 @@ user database, provider marketplace or prompt storage** — it routes, and that 
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset=".github/assets/web-ui-dark.png">
-    <img alt="The Haarness Router dashboard: the endpoint, each provider's key and circuit state, live activity and the commands to connect a client" src=".github/assets/web-ui-light.png" width="100%">
+    <img alt="The Pengby Router dashboard: the endpoint, each provider's key and circuit state, live activity and the commands to connect a client" src=".github/assets/web-ui-light.png" width="100%">
   </picture>
 </p>
 
-## Why Haarness Router
+## Why Pengby Router
 
 <table>
 <tr>
@@ -84,14 +84,14 @@ overrides validated before startup. Prometheus metrics with bounded labels, one 
 
 ## Quick start
 
-Install the router with one command. It goes into `~/.local/bin` (on Windows, `%LOCALAPPDATA%\Haarness\bin`):
+Install the router with one command. It goes into `~/.local/bin` (on Windows, `%LOCALAPPDATA%\Pengby\bin`):
 
 ```bash
-curl -fsSL https://haarness.ai/install-router.sh | sh
+curl -fsSL https://pengby.com/install-router.sh | sh
 ```
 
 ```powershell
-irm https://haarness.ai/install-router.ps1 | iex     # Windows PowerShell
+irm https://pengby.com/install-router.ps1 | iex     # Windows PowerShell
 ```
 
 Then set the API key of any provider you use and start it. No configuration file is needed: the router
@@ -99,19 +99,19 @@ sets up one provider for each key it finds and lists every model those providers
 
 ```bash
 export OPENAI_API_KEY='...'          # and/or ANTHROPIC_API_KEY, GEMINI_API_KEY, GROQ_API_KEY, …
-haarness-router
+pengby-router
 ```
 
 ```text
-  Haarness Router <version>
+  Pengby Router <version>
 
   API        http://127.0.0.1:8080/v1
   Dashboard  http://127.0.0.1:8080/ui
   Providers  openai
   Config     provider keys in the environment
 
-  Connect Haarness:
-  haarness provider connect-router http://127.0.0.1:8080
+  Connect Pengby:
+  pengby provider connect-router http://127.0.0.1:8080
 ```
 
 It listens on loopback only. Without any key it still starts and its dashboard says what to set; the keys
@@ -132,8 +132,8 @@ names the missing one.
 **From source**, with a stable Rust toolchain (CI uses 1.94; the workspace declares 1.88 as its minimum):
 
 ```bash
-git clone https://github.com/haarness/haarness-router && cd haarness-router
-cargo run --release --bin haarness-router
+git clone https://github.com/pengby-ai/pengby-router && cd pengby-router
+cargo run --release --bin pengby-router
 ```
 
 Any OpenAI client works unchanged — see the [Python](examples/openai_python.py) and
@@ -143,18 +143,18 @@ Any OpenAI client works unchanged — see the [Python](examples/openai_python.py
 import os
 from openai import OpenAI
 
-client = OpenAI(base_url="http://127.0.0.1:8080/v1", api_key=os.getenv("HAARNESS_ROUTER_KEY", "unused"))
+client = OpenAI(base_url="http://127.0.0.1:8080/v1", api_key=os.getenv("PENGBY_ROUTER_KEY", "unused"))
 client.chat.completions.create(model="openai/gpt-5-nano", messages=[{"role": "user", "content": "Hi"}])
 ```
 
 A self-hosted router accepts requests without a key by default. Before exposing it beyond loopback, start
-it with `--require-key` (it then reads the key from `HAARNESS_ROUTER_KEY`) or set `[auth]`, and read the
+it with `--require-key` (it then reads the key from `PENGBY_ROUTER_KEY`) or set `[auth]`, and read the
 [security model](docs/security.md).
 
 ## How it fits
 
 ```text
-client  -- Authorization: Bearer <router key, optional> -->  haarness-router  -- provider credential -->  provider
+client  -- Authorization: Bearer <router key, optional> -->  pengby-router  -- provider credential -->  provider
                                                                   |
                                                   /ui dashboard · /metrics · /healthz
 ```
@@ -171,10 +171,10 @@ Configuration is the provider keys in the environment, or one TOML file, plus re
 overrides and `--host`/`--port`/`--bind`; values only *name* the environment variables that hold secrets.
 See [configuration](docs/configuration.md) and the [API reference](docs/api.md).
 
-**From Haarness**, connect the router by address — **Settings → Providers → Connect Haarness Router** in
-Desktop, **/providers → Connect Haarness Router** in the terminal UI, or
-`haarness provider connect-router http://127.0.0.1:8080` — and its models appear on their own. See
-[Use with Haarness](docs/haarness.md).
+**From Pengby**, connect the router by address — **Settings → Providers → Connect Pengby Router** in
+Desktop, **/providers → Connect Pengby Router** in the terminal UI, or
+`pengby provider connect-router http://127.0.0.1:8080` — and its models appear on their own. See
+[Use with Pengby](docs/pengby.md).
 
 ## Workspace
 
@@ -184,9 +184,9 @@ Desktop, **/providers → Connect Haarness Router** in the terminal UI, or
 | `router-core` | Configuration, capabilities, authentication, routing, fallback and circuit breakers. |
 | `router-providers` | The OpenAI-compatible, OpenAI Responses, Anthropic, Gemini and Bedrock adapters, SSE, PDFs and model discovery. |
 | `router-server` | The Axum HTTP/SSE surface, metrics and the embedded dashboard. |
-| `haarness-router` | The server binary, plus the `live-smoke`, `mock-provider` and `load-test` tools. |
+| `haarness-router` | The `pengby-router` server binary, plus the `live-smoke`, `mock-provider` and `load-test` tools. |
 
-[Haarness Cloud](https://haarness.ai/product/cloud) builds its managed, metered router on
+[Pengby Cloud](https://pengby.com/product/cloud) builds its managed, metered router on
 `router-protocol`, `router-core` and `router-providers`; nothing billing-related lives here.
 
 ## Documentation
@@ -199,23 +199,23 @@ The [docs index](docs/README.md) lists every page. The most used:
 - [Security model](docs/security.md) and [observability](docs/observability.md) — what is protected, logged and measured.
 - [Development](docs/development.md) and [testing](docs/testing.md) — building, running, the test suites and the load harness.
 
-## The Haarness family
+## The Pengby family
 
 | Repository | What it is |
 | --- | --- |
-| **[haarness](https://github.com/haarness/haarness)** | The agent, terminal UI, Desktop, server and SDKs. Apache 2.0. |
-| **[haarness-router](https://github.com/haarness/haarness-router)** | This repository: a stateless, OpenAI-compatible model router you can host yourself. MIT. |
+| **[pengby](https://github.com/pengby-ai/pengby)** | The agent, terminal UI, Desktop, server and SDKs. Apache 2.0. |
+| **[pengby-router](https://github.com/pengby-ai/pengby-router)** | This repository: a stateless, OpenAI-compatible model router you can host yourself. MIT. |
 
-[Haarness Cloud](https://haarness.ai/product/cloud) is the hosted service at haarness.ai. Haarness for
-[iPhone and iPad](https://apps.apple.com/app/haarness/id6824975500) is free on the App Store, and [Android](https://haarness.ai/product/android) is coming soon.
+[Pengby Cloud](https://pengby.com/product/cloud) is the hosted service at pengby.com. Pengby for
+[iPhone and iPad](https://apps.apple.com/app/haarness/id6824975500) is free on the App Store, and [Android](https://pengby.com/product/android) is coming soon.
 
 ## Contributing
 
 Read [CONTRIBUTING.md](CONTRIBUTING.md) for the checks every change runs. Everyone taking part follows
-the Haarness [Code of Conduct](https://github.com/haarness/.github/blob/main/CODE_OF_CONDUCT.md); report
-security problems privately as described in [SECURITY.md](https://github.com/haarness/.github/blob/main/SECURITY.md).
+the Pengby [Code of Conduct](https://github.com/pengby-ai/.github/blob/main/CODE_OF_CONDUCT.md); report
+security problems privately as described in [SECURITY.md](https://github.com/pengby-ai/.github/blob/main/SECURITY.md).
 
 ## License
 
-Haarness Router is licensed under the [MIT License](LICENSE). The Haarness name and logo are trademarks
+Pengby Router is licensed under the [MIT License](LICENSE). The Pengby name and logo are trademarks
 and are not covered by the license.

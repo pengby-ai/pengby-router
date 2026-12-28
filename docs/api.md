@@ -1,6 +1,6 @@
 # API reference
 
-Haarness Router serves the OpenAI Chat Completions API. The public request and response types follow the
+Pengby Router serves the OpenAI Chat Completions API. The public request and response types follow the
 [OpenAI Chat Completions reference](https://platform.openai.com/docs/api-reference/chat) and live in
 `crates/router-protocol`.
 
@@ -51,9 +51,12 @@ Every response carries `X-Request-ID`. A routed completion also carries:
 
 | Header | Value |
 | --- | --- |
-| `X-Haarness-Provider` | The configured provider that answered. |
-| `X-Haarness-Model` | The upstream model it used. |
-| `X-Haarness-Attempts` | How many targets were tried, the answering one included. |
+| `X-Pengby-Provider` | The configured provider that answered. |
+| `X-Pengby-Model` | The upstream model it used. |
+| `X-Pengby-Attempts` | How many targets were tried, the answering one included. |
+
+The three are also sent under the names they had when this was Haarness Router (`X-Haarness-Provider` and so
+on), with the same values.
 
 ## What a request may contain
 

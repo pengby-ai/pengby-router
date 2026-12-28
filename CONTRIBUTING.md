@@ -1,10 +1,10 @@
-# Contributing to Haarness Router
+# Contributing to Pengby Router
 
 Thanks for helping. This file explains how to get a change merged.
 
-By participating you agree to follow the Haarness
-[Code of Conduct](https://github.com/haarness/.github/blob/main/CODE_OF_CONDUCT.md). Security problems go
-to [the security policy](https://github.com/haarness/.github/blob/main/SECURITY.md), never to a public issue.
+By participating you agree to follow the Pengby
+[Code of Conduct](https://github.com/pengby-ai/.github/blob/main/CODE_OF_CONDUCT.md). Security problems go
+to [the security policy](https://github.com/pengby-ai/.github/blob/main/SECURITY.md), never to a public issue.
 
 ## Before you start
 
@@ -18,13 +18,13 @@ to [the security policy](https://github.com/haarness/.github/blob/main/SECURITY.
 
 You need a stable Rust toolchain: CI uses 1.94.0 and the workspace declares 1.88 as its minimum. The
 [development guide](docs/development.md) covers build profiles, a credential-free mock setup and the
-layout, and the [build and run skill](.skills/haarness-router-build-run/SKILL.md) describes the shortest
+layout, and the [build and run skill](.skills/pengby-router-build-run/SKILL.md) describes the shortest
 loop and how to keep the build cache warm.
 
 ```bash
 export OPENAI_API_KEY='...' ANTHROPIC_API_KEY='...' GEMINI_API_KEY='...'   # any you have
-cargo run --bin haarness-router                                            # no file: the keys above
-cargo run --bin haarness-router -- --config config.example.toml           # or a configuration file
+cargo run --bin pengby-router                                            # no file: the keys above
+cargo run --bin pengby-router -- --config config.example.toml           # or a configuration file
 ```
 
 ## Checks
@@ -53,5 +53,5 @@ local fake upstream.
 
 ## Licensing of contributions
 
-Haarness Router is licensed under the [MIT License](LICENSE). Unless you state otherwise, any
+Pengby Router is licensed under the [MIT License](LICENSE). Unless you state otherwise, any
 contribution you intentionally submit for inclusion is licensed under the same terms.

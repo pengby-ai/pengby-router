@@ -1,10 +1,10 @@
-# Haarness Router documentation
+# Pengby Router documentation
 
 Start with the [README](../README.md) for what the router is and a one-minute quick start.
 
 ## Guides
 
-- [Use with Haarness](haarness.md) — connect the router from Desktop, the terminal UI or the CLI, and pick its models.
+- [Use with Pengby](pengby.md) — connect the router from Desktop, the terminal UI or the CLI, and pick its models.
 - [Web UI](web-ui.md) — the embedded dashboard, its protection and process-local router keys.
 - [Providers](providers.md) — built-in kinds, Vertex AI and Bedrock, capabilities, reasoning, adding an adapter.
 

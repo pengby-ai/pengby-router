@@ -42,16 +42,18 @@ authentication is off, otherwise it needs a router key or the scrape-only token 
 - `haarness_router_upstream_failures_total` counts every failed upstream call, including fallback attempts
   a later target recovered, with `class` one of `4xx`, `5xx`, `timeout`, `connect` or `other`.
 - `haarness_router_circuit_state` is `0` closed, `1` open, `2` half-open.
+- The series keep the `haarness_router_` prefix from when this was Haarness Router, so existing dashboards and
+  alerts go on working.
 - Every series exists from startup, so a dashboard sees zeros rather than gaps.
 
 A Prometheus job that reads the scrape token from a file:
 
 ```yaml
 scrape_configs:
-  - job_name: haarness-router
+  - job_name: pengby-router
     authorization:
       type: Bearer
-      credentials_file: /run/secrets/haarness-metrics-token
+      credentials_file: /run/secrets/pengby-metrics-token
     static_configs:
       - targets: ["127.0.0.1:8080"]
 ```
@@ -60,8 +62,8 @@ scrape_configs:
 
 Logs go to standard error. When it is a terminal they are readable text, after a short startup summary;
 otherwise (a service manager, a container, a pipe) they are JSON lines, the first one
-`haarness router listening` with the address, version, configuration source and provider count.
-`--log-format text|json` or `HAARNESS_ROUTER_LOG_FORMAT` overrides the choice. `RUST_LOG` replaces the
+`pengby router listening` with the address, version, configuration source and provider count.
+`--log-format text|json` or `PENGBY_ROUTER_LOG_FORMAT` overrides the choice. `RUST_LOG` replaces the
 default `info,tower_http=warn` filter.
 
 At `info`, each chat completion request writes one `request finished` line with: the request ID, the
@@ -82,7 +84,7 @@ more digits, email addresses, link paths, and long words that mix cases with dig
 - To follow a request into a provider, use the provider's own request ID in the log line (`x-request-id`
   from OpenAI-compatible APIs, `request-id` from Anthropic, `x-amzn-requestid` from Bedrock). The router
   never sends its request ID or trace context upstream; see the [security model](security.md).
-- `X-Haarness-Provider`, `X-Haarness-Model` and `X-Haarness-Attempts` on the response say which target
+- `X-Pengby-Provider`, `X-Pengby-Model` and `X-Pengby-Attempts` on the response say which target
   answered and after how many attempts.
 
 The dashboard's **Observability** view parses the same metrics and shows the raw exposition; see

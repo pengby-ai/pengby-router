@@ -1,15 +1,15 @@
 # Configuration
 
-Haarness Router assembles its configuration in layers:
+Pengby Router assembles its configuration in layers:
 
-1. A TOML file supplies the readable baseline: the one named by `--config` or `HAARNESS_ROUTER_CONFIG`,
+1. A TOML file supplies the readable baseline: the one named by `--config` or `PENGBY_ROUTER_CONFIG`,
    else `config.toml` in the current folder. With neither, the router
    [starts from its built-in defaults](#starting-without-a-configuration-file) and the provider keys it
    finds in the environment.
 2. Repeatable `--set TOML_PATH=VALUE` arguments apply typed overrides, in order.
 3. `--require-key` or `--no-auth`, if given, switch authentication on or off.
 4. Repeatable `--unset TOML_PATH` arguments remove values or whole sections.
-5. `--host`, `--port` or `--bind` (or `HAARNESS_ROUTER_HOST`, `HAARNESS_ROUTER_PORT`, `HAARNESS_ROUTER_BIND`)
+5. `--host`, `--port` or `--bind` (or `PENGBY_ROUTER_HOST`, `PENGBY_ROUTER_PORT`, `PENGBY_ROUTER_BIND`)
    override the listening address last.
 6. Secrets are read from the environment variables the configuration names.
 
@@ -23,7 +23,7 @@ preset plus a local endpoint). [Providers](providers.md) shows Vertex AI and Bed
 
 ## Starting without a configuration file
 
-`haarness-router` with no `--config`, no `HAARNESS_ROUTER_CONFIG` and no `config.toml` in the current folder
+`pengby-router` with no `--config`, no `PENGBY_ROUTER_CONFIG` and no `config.toml` in the current folder
 starts from the defaults in the [reference](#reference) below and sets up one provider for each of these
 variables that is set and not empty:
 
@@ -54,23 +54,23 @@ variable is not set answers `400 provider_not_configured`, naming it. Set the va
 local endpoint needs no file:
 
 ```bash
-haarness-router --set 'aliases.fast.targets=["openai/gpt-5-nano","gemini/gemini-3.5-flash-lite"]'
-haarness-router --require-key --host 0.0.0.0     # clients then need HAARNESS_ROUTER_KEY
+pengby-router --set 'aliases.fast.targets=["openai/gpt-5-nano","gemini/gemini-3.5-flash-lite"]'
+pengby-router --require-key --host 0.0.0.0     # clients then need PENGBY_ROUTER_KEY
 ```
 
-A configuration named with `--config` or `HAARNESS_ROUTER_CONFIG` that cannot be read still stops startup.
+A configuration named with `--config` or `PENGBY_ROUTER_CONFIG` that cannot be read still stops startup.
 
 ## Configuration file
 
 ```bash
-haarness-router --config /etc/haarness/router.toml
+pengby-router --config /etc/pengby/router.toml
 ```
 
 `--config -` reads the complete TOML document from standard input, for pipelines and container
 config injection:
 
 ```bash
-haarness-router --config - < /run/config/router.toml
+pengby-router --config - < /run/config/router.toml
 ```
 
 ## Command-line overrides
@@ -79,7 +79,7 @@ haarness-router --config - < /run/config/router.toml
 strings:
 
 ```bash
-haarness-router --config config.toml \
+pengby-router --config config.toml \
   --set server.max_request_bytes=16777216 \
   --set server.max_concurrent_requests=30000 \
   --set web_ui.enabled=false \
@@ -91,7 +91,7 @@ Shell-quote any override with spaces, brackets, braces or quotes. Keys that cont
 path segments:
 
 ```bash
-haarness-router --config config.toml \
+pengby-router --config config.toml \
   --set 'models."openai/gpt-5-nano".capabilities.reasoning=true' \
   --set 'aliases.fast.targets=["openai/gpt-5-nano","gemini/gemini-3.5-flash-lite"]'
 ```
@@ -101,7 +101,7 @@ New provider and model sections can be assembled from several arguments:
 ```bash
 export GROQ_API_KEY='...'
 
-haarness-router --config config.toml \
+pengby-router --config config.toml \
   --set providers.groq.kind=groq \
   --set providers.groq.api_key_env=GROQ_API_KEY \
   --set 'models."groq/llama-3.3-70b-versatile"={}'
@@ -112,7 +112,7 @@ and alias that refers to a removed provider must change in the same invocation, 
 result. With `config.example.toml`, removing Gemini looks like this:
 
 ```bash
-haarness-router --config config.toml \
+pengby-router --config config.toml \
   --unset providers.gemini \
   --unset 'models."gemini/gemini-4-argon"' \
   --unset 'models."gemini/gemini-3.8-flash"' \
@@ -123,9 +123,9 @@ haarness-router --config config.toml \
 ## Listening address
 
 ```bash
-haarness-router --config config.toml --port 9090
-haarness-router --config config.toml --host 0.0.0.0 --port 9090
-haarness-router --config config.toml --bind 127.0.0.1:9090
+pengby-router --config config.toml --port 9090
+pengby-router --config config.toml --host 0.0.0.0 --port 9090
+pengby-router --config config.toml --bind 127.0.0.1:9090
 ```
 
 `--bind` conflicts with `--host` and `--port`. The default is `127.0.0.1:8080`, loopback only.
@@ -135,9 +135,9 @@ haarness-router --config config.toml --bind 127.0.0.1:9090
 ```toml
 [auth]
 enabled = true
-router_key_envs = ["HAARNESS_ROUTER_KEY"]
+router_key_envs = ["PENGBY_ROUTER_KEY"]
 # Optional: a token that can read /metrics but cannot call models.
-metrics_token_env = "HAARNESS_METRICS_TOKEN"
+metrics_token_env = "PENGBY_METRICS_TOKEN"
 ```
 
 - Omitting `[auth]`, or `enabled = false`, accepts model API requests without a key. An older
@@ -146,11 +146,23 @@ metrics_token_env = "HAARNESS_METRICS_TOKEN"
   accepts any router key or the scrape token; the scrape token is refused everywhere else. A missing or
   empty variable stops startup.
 - With authentication off, `/metrics` is as open as `/v1` and `metrics_token_env` is ignored.
-- `--require-key` is shorthand for `enabled = true` with `router_key_envs = ["HAARNESS_ROUTER_KEY"]`;
+- `--require-key` is shorthand for `enabled = true` with `router_key_envs = ["PENGBY_ROUTER_KEY"]`;
   `--no-auth` sets `enabled = false`.
 - Keys created in the Web UI are extra, process-local keys; they do not switch authentication on.
 
 See [observability](observability.md) for the metrics themselves and a Prometheus scrape configuration.
+
+## Coming from Haarness Router
+
+Pengby Router was called Haarness Router up to 0.1.29. An existing setup needs no change:
+
+- The installer puts `haarness-router` beside `pengby-router`; a build from source makes both. They are the same
+  program.
+- Where a `PENGBY_…` variable is unset or empty, its former name is read: `HAARNESS_ROUTER_CONFIG`,
+  `HAARNESS_ROUTER_KEY`, and so on. That holds for the variables a configuration names too: one that says
+  `PENGBY_UI_PASSWORD` finds `HAARNESS_UI_PASSWORD`. A configuration that still says `HAARNESS_…` reads just that.
+- Metrics, `owned_by` in `/v1/models`, runtime keys and what the dashboard keeps in the browser are named as they
+  were, and the response headers carry both names.
 
 ## Reference
 
@@ -226,9 +238,9 @@ An empty table (`[models."openai/gpt-5-nano"]`) declares a model with its provid
 
 On a terminal the router starts with a short summary on standard error — its version, the API and dashboard
 addresses, the providers it set up (or the variables to set), where its configuration came from and the
-command that connects Haarness — and then logs readable text. When standard error is not a terminal
+command that connects Pengby — and then logs readable text. When standard error is not a terminal
 (a service manager, a container, a pipe) it writes JSON lines instead, starting with a
-`haarness router listening` line. `--log-format text|json` or `HAARNESS_ROUTER_LOG_FORMAT` chooses either
+`pengby router listening` line. `--log-format text|json` or `PENGBY_ROUTER_LOG_FORMAT` chooses either
 explicitly; `NO_COLOR` turns colour off. `RUST_LOG` replaces the default `info,tower_http=warn` filter. See
 [observability](observability.md#logs) for the fields and [security](security.md) for what is never logged.
 
@@ -243,7 +255,7 @@ variables that hold them:
 
 ```bash
 export OPENAI_API_KEY='provider-secret'
-haarness-router --config config.toml --set providers.openai.api_key_env=OPENAI_API_KEY
+pengby-router --config config.toml --set providers.openai.api_key_env=OPENAI_API_KEY
 ```
 
 The router reads each variable once at startup and never returns it through the API or the Web UI. To

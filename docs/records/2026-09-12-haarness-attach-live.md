@@ -1,7 +1,7 @@
 # Haarness attach through the router — live run, 2026-09-12
 
 `scripts/test-haarness-attach.py` with release binaries of Haarness and Haarness Router, against the live
-providers of the maintainers' Stackforward credentials. See [Use with Haarness](../haarness.md#verification)
+providers of the maintainers' Stackforward credentials. See [Use with Haarness](../pengby.md#verification)
 for how to run it.
 
 - Attached streaming, server-side read tools and continuation passed for GPT-6 Astra, all three GPT-5.6

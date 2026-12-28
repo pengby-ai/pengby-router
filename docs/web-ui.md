@@ -1,6 +1,6 @@
 # Embedded Web UI
 
-The Web UI is compiled into `haarness-router` and served by the same Axum process as the OpenAI-compatible API. It adds no Node.js runtime, filesystem asset directory, database, or second listening port.
+The Web UI is compiled into `pengby-router` and served by the same Axum process as the OpenAI-compatible API. It adds no Node.js runtime, filesystem asset directory, database, or second listening port.
 
 ## Open it
 
@@ -9,13 +9,13 @@ Start the router with any configuration that leaves `web_ui.enabled` on (the def
 `--port`, `--host` and `--bind` move both:
 
 ```bash
-haarness-router --config config.toml --port 9090      # http://127.0.0.1:9090/ui
+pengby-router --config config.toml --port 9090      # http://127.0.0.1:9090/ui
 ```
 
 Other dashboard settings can be overridden without editing the file:
 
 ```bash
-haarness-router --config config.toml \
+pengby-router --config config.toml \
   --set web_ui.path=/control \
   --set web_ui.allow_runtime_key_management=false \
   --set web_ui.max_runtime_keys=32
@@ -32,7 +32,7 @@ The interface has six views:
 - **Overview** — the endpoint with one-click copy and whether the router is ready; each provider with its
   key and circuit state; the model and alias counts; live activity (requests, active streams, error rate and
   average time to the first event, each with a line of what the page sampled in the last minutes); and the command
-  that connects Haarness, the OpenAI SDK line and a curl request. With no provider yet it lists the provider
+  that connects Pengby, the OpenAI SDK line and a curl request. With no provider yet it lists the provider
   key variables to set before restarting the router.
 - **Playground** — a conversation through the router's own `/v1/chat/completions`. A searchable picker
   holds the aliases and every declared or reported model. Answers stream by default (**Stop** or Esc ends
@@ -61,8 +61,8 @@ Content-Security-Policy allows only its own script and stylesheet.
 [web_ui]
 enabled = true
 path = "/ui"
-basic_auth_username_env = "HAARNESS_UI_USERNAME"
-basic_auth_password_env = "HAARNESS_UI_PASSWORD"
+basic_auth_username_env = "PENGBY_UI_USERNAME"
+basic_auth_password_env = "PENGBY_UI_PASSWORD"
 allow_runtime_key_management = true
 max_runtime_keys = 64
 ```
