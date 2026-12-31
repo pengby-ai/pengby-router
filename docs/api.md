@@ -73,7 +73,8 @@ on), with the same values.
 - **PDFs:** sent natively to targets with `pdf`; otherwise, on targets with `pdf_text_extraction`, the
   router fetches the file (HTTPS only, with SSRF protections) or decodes its base64 and sends the
   extracted text. A PDF with no extractable text (a scan) returns `unsupported_file` instead of an empty
-  document.
+  document. A link that cannot be downloaded and a file that cannot be read are a `400` naming
+  `messages.content.file.file_data`; neither counts against the target's circuit.
 - **Structured output:** `response_format` passes through to compatible endpoints and is translated to
   Anthropic's and Gemini's native schema controls.
 - **Prompt caching:** an OpenRouter-style `cache_control` (`type`, optional `ttl`) on a message or content

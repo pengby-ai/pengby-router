@@ -7,7 +7,7 @@ mod error;
 mod observability;
 mod router;
 
-pub use capabilities::{Capabilities, Requirements};
+pub use capabilities::{Capabilities, Requirements, is_public_address};
 pub use circuit::{CircuitBreaker, CircuitState};
 pub use config::{
     AliasConfig, AppConfig, AuthConfig, ConfigSource, ModelConfig, ProviderConfig, ProviderKind,

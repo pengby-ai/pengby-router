@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-    attachment::prepare_pdf_fallback,
+    attachment::{parse_data_url, prepare_pdf_fallback},
     sse::{request_error, upstream_request_id},
     transport::ProviderTransport,
 };
@@ -961,26 +961,6 @@ fn media_source(kind: &str, value: &str) -> Result<Value, RouterError> {
     }
     let (media_type, data) = parse_data_url(value)?;
     Ok(json!({"type": kind, "source": {"type": "base64", "media_type": media_type, "data": data}}))
-}
-
-fn parse_data_url(value: &str) -> Result<(&str, &str), RouterError> {
-    let payload = value.strip_prefix("data:").ok_or_else(|| {
-        RouterError::invalid("attachment must be HTTPS or a data URL", "messages.content")
-    })?;
-    let (metadata, data) = payload
-        .split_once(',')
-        .ok_or_else(|| RouterError::invalid("malformed data URL", "messages.content"))?;
-    // `data:image/jpeg;name=photo.jpg;base64,` names the file too; the media
-    // type is what comes before the first parameter.
-    let mut metadata = metadata.split(';');
-    let media_type = metadata.next().unwrap_or_default();
-    if !metadata.any(|parameter| parameter == "base64") {
-        return Err(RouterError::invalid(
-            "data URL must use base64 encoding",
-            "messages.content",
-        ));
-    }
-    Ok((media_type, data))
 }
 
 fn message_texts(message: &Message) -> Result<Vec<String>, RouterError> {

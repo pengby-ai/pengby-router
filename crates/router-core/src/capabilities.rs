@@ -399,16 +399,19 @@ fn validate_attachment_source(source: &str, parameter: &str) -> Result<(), Route
             parameter,
         ));
     }
-    let host = url.host_str().unwrap_or_default().to_ascii_lowercase();
+    let host = url.host_str().unwrap_or_default().trim_end_matches('.');
     if host == "localhost" || host.ends_with(".localhost") {
         return Err(RouterError::invalid(
             "attachment URL host is not public",
             parameter,
         ));
     }
-    if let Ok(ip) = host.parse::<IpAddr>()
-        && !is_public_literal(ip)
-    {
+    let literal = match url.host() {
+        Some(url::Host::Ipv4(ip)) => Some(IpAddr::V4(ip)),
+        Some(url::Host::Ipv6(ip)) => Some(IpAddr::V6(ip)),
+        _ => None,
+    };
+    if literal.is_some_and(|ip| !is_public_address(ip)) {
         return Err(RouterError::invalid(
             "attachment URL address is not public",
             parameter,
@@ -417,23 +420,123 @@ fn validate_attachment_source(source: &str, parameter: &str) -> Result<(), Route
     Ok(())
 }
 
-fn is_public_literal(ip: IpAddr) -> bool {
+/// Whether `ip` is an address on the public internet: not one of the ranges
+/// set aside for private, local, shared, reserved, documentation or multicast
+/// use, nor an IPv6 address that stands for such an IPv4 one.
+#[must_use]
+pub fn is_public_address(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(ip) => {
+            let [a, b, c, _] = ip.octets();
             !(ip.is_private()
                 || ip.is_loopback()
                 || ip.is_link_local()
-                || ip.is_broadcast()
                 || ip.is_documentation()
-                || ip.is_unspecified()
-                || ip.is_multicast())
+                || ip.is_multicast()
+                // "This network", and the reserved block with broadcast.
+                || a == 0
+                || a >= 240
+                // Shared by carriers and clouds behind their own NAT.
+                || (a == 100 && (64..128).contains(&b))
+                // Protocol assignments, and network benchmarking.
+                || (a, b, c) == (192, 0, 0)
+                || (a == 198 && matches!(b, 18 | 19)))
         }
         IpAddr::V6(ip) => {
-            !(ip.is_loopback()
-                || ip.is_unspecified()
-                || ip.is_unique_local()
-                || ip.is_unicast_link_local()
-                || ip.is_multicast())
+            let segments = ip.segments();
+            let ipv4 = |high: u16, low: u16| {
+                let ([a, b], [c, d]) = (high.to_be_bytes(), low.to_be_bytes());
+                is_public_address(IpAddr::from([a, b, c, d]))
+            };
+            match segments {
+                // IPv4-compatible (with `::` and `::1`), IPv4-mapped, and
+                // translated by NAT64.
+                [0, 0, 0, 0, 0, 0 | 0xffff, high, low]
+                | [0x64, 0xff9b, 0, 0, 0, 0, high, low]
+                // Carried over IPv4 (6to4).
+                | [0x2002, high, low, ..] => ipv4(high, low),
+                // Tunnels to an address it hides (Teredo), a site's own NAT64,
+                // and documentation.
+                [0x2001, 0 | 0xdb8, ..] | [0x64, 0xff9b, 1, ..] => false,
+                _ => {
+                    !(ip.is_unique_local()
+                        || ip.is_unicast_link_local()
+                        || ip.is_multicast()
+                        // Site-local, the range unique local ones replaced.
+                        || segments[0] & 0xffc0 == 0xfec0)
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use router_protocol::ChatCompletionRequest;
+
+    use super::Requirements;
+
+    /// Whether a request may carry an image linked at `host`.
+    fn takes(host: &str) -> bool {
+        let request: ChatCompletionRequest = serde_json::from_value(serde_json::json!({
+            "model": "p/m", "messages": [{"role": "user", "content": [
+                {"type": "image_url", "image_url": {"url": format!("https://{host}/a.png")}}
+            ]}]
+        }))
+        .unwrap();
+        Requirements::from_request(&request).is_ok()
+    }
+
+    #[test]
+    fn links_to_addresses_off_the_public_internet_are_refused() {
+        for host in [
+            "localhost",
+            "localhost.",
+            "files.localhost.",
+            "127.0.0.1",
+            "2130706433",
+            "10.0.0.1",
+            "169.254.169.254",
+            "0.1.2.3",
+            "100.64.0.1",
+            "100.100.100.200",
+            "192.0.0.192",
+            "198.18.0.1",
+            "240.0.0.1",
+            "255.255.255.255",
+            "[::]",
+            "[::1]",
+            "[::127.0.0.1]",
+            "[::ffff:169.254.169.254]",
+            "[64:ff9b::a9fe:a9fe]",
+            "[64:ff9b:1::1]",
+            "[2002:a9fe:a9fe::1]",
+            "[2001:0:1::1]",
+            "[2001:db8::1]",
+            "[fd00:ec2::254]",
+            "[fe80::1]",
+            "[fec0::1]",
+            "[ff02::1]",
+        ] {
+            assert!(!takes(host), "{host}");
+        }
+    }
+
+    #[test]
+    fn links_to_public_addresses_are_taken() {
+        for host in [
+            "example.com",
+            "localhost.example.com",
+            "8.8.8.8",
+            "100.63.0.1",
+            "100.128.0.1",
+            "198.20.0.1",
+            "[2606:4700:4700::1111]",
+            "[::ffff:8.8.8.8]",
+            "[64:ff9b::808:808]",
+            "[2002:808:808::1]",
+        ] {
+            assert!(takes(host), "{host}");
         }
     }
 }

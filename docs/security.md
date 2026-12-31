@@ -16,7 +16,7 @@ who can reach the model API can use it. Web UI access controls remain independen
 - `/metrics` follows the model API's authentication. With authentication enabled it requires `Authorization: Bearer` with a router key or the optional scrape token named by `auth.metrics_token_env`; that token reads metrics and cannot call models. With authentication disabled, the loopback default, `/metrics` is open to anyone who can reach the listener, just like `/v1`. `/healthz` and `/readyz` are always open.
 - Configuration contains environment-variable names, not secret values. Missing referenced variables fail startup.
 - `X-Upstream-API-Key` is disabled by default. When enabled it requires an exact model and disables alias fallback and configured-key fallback.
-- Public attachment URLs must use HTTPS without embedded credentials. Local PDF materialization resolves DNS, rejects any private/loopback/link-local/multicast result, pins a validated public address, disables implicit redirects, and revalidates up to three redirects.
+- Public attachment URLs must use HTTPS without embedded credentials. Local PDF materialization resolves DNS, rejects any result off the public internet (private, loopback, link-local, carrier-shared, reserved, documentation and multicast ranges, and IPv6 addresses that stand for one of those), pins a validated public address, disables implicit redirects, and revalidates up to three redirects.
 - PDF downloads are limited to 20 MiB and extracted text to 4 MiB. Request bodies default to 32 MiB and SSE frames to 1 MiB.
 - HTTP provider URLs require explicit `allow_insecure_http = true` and are intended only for loopback tests.
 - CORS is not enabled. The default bind address is loopback.

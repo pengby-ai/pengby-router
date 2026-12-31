@@ -14,7 +14,7 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use crate::{
-    attachment::prepare_pdf_fallback,
+    attachment::{parse_data_url, prepare_pdf_fallback},
     sse::{request_error, upstream_failure, upstream_request_id},
     transport::ProviderTransport,
 };
@@ -650,15 +650,7 @@ fn media_part(value: &str) -> Result<Value, RouterError> {
     if value.starts_with("https://") {
         return Ok(json!({"fileData": {"fileUri": value}}));
     }
-    let payload = value.strip_prefix("data:").ok_or_else(|| {
-        RouterError::invalid("attachment must be HTTPS or a data URL", "messages.content")
-    })?;
-    let (metadata, data) = payload
-        .split_once(',')
-        .ok_or_else(|| RouterError::invalid("malformed data URL", "messages.content"))?;
-    let mime = metadata.strip_suffix(";base64").ok_or_else(|| {
-        RouterError::invalid("data URL must use base64 encoding", "messages.content")
-    })?;
+    let (mime, data) = parse_data_url(value)?;
     Ok(json!({"inlineData": {"mimeType": mime, "data": data}}))
 }
 
@@ -1237,6 +1229,14 @@ mod tests {
         // Gemini 2.5 checks no signatures.
         let body = gemini_request(&request("gemini-2.5-flash", serde_json::json!([]))).unwrap();
         assert_eq!(signature(&body, 1, 0), None);
+    }
+
+    #[test]
+    fn a_data_url_that_names_its_file_keeps_only_the_media_type() {
+        assert_eq!(
+            super::media_part("data:image/jpeg;name=photo.jpg;base64,AAAA").unwrap(),
+            json!({"inlineData": {"mimeType": "image/jpeg", "data": "AAAA"}})
+        );
     }
 
     #[test]
