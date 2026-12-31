@@ -129,14 +129,19 @@ pub(crate) async fn discover_remembering(
             }
         };
         let body = read_json(request).await?;
-        let rows = body[if vertex.is_some() {
-            "publisherModels"
-        } else if protocol == ProviderProtocol::GeminiGenerateContent || xai {
-            "models"
+        // Together answers the bare list, without the `data` around it.
+        let rows = if body.is_array() && protocol == ProviderProtocol::OpenAiChatCompletions {
+            body.as_array()?
         } else {
-            "data"
-        }]
-        .as_array()?;
+            body[if vertex.is_some() {
+                "publisherModels"
+            } else if protocol == ProviderProtocol::GeminiGenerateContent || xai {
+                "models"
+            } else {
+                "data"
+            }]
+            .as_array()?
+        };
         for entry in rows {
             let model = if vertex.is_some() {
                 vertex_model(config, entry)
@@ -332,9 +337,21 @@ fn model_entry(config: &ProviderConfig, entry: &Value) -> Option<ModelObject> {
     if config.kind.is_native_openai() && !openai_chat_model(id) {
         return None;
     }
+    // Fireworks and Together host embeddings, rerankers and media models
+    // too, and mark them. A mark they have yet to invent keeps its model.
+    let other_task = match config.kind {
+        ProviderKind::Fireworks => entry["supports_chat"] == false,
+        ProviderKind::Together => entry["type"].as_str().is_some_and(|kind| {
+            matches!(
+                kind,
+                "audio" | "embedding" | "image" | "moderation" | "rerank" | "transcribe" | "video"
+            )
+        }),
+        _ => false,
+    };
     // OpenRouter lists batch-only variants (no chat route in `endpoints`)
-    // and image and audio generators beside its chat models; its routers
-    // (`openrouter/auto`) answer chats in text.
+    // and image, audio, video and embedding models beside its chat models;
+    // its routers (`openrouter/auto`) answer chats in text.
     let chat_route = entry["endpoints"].as_array().is_none_or(|routes| {
         routes.iter().any(|route| {
             route
@@ -347,11 +364,10 @@ fn model_entry(config: &ProviderConfig, entry: &Value) -> Option<ModelObject> {
             .pointer("/architecture/output_modalities")
             .and_then(Value::as_array)
             .is_some_and(|modalities| {
-                modalities
-                    .iter()
-                    .any(|modality| matches!(modality.as_str(), Some("image" | "audio")))
+                let has = |wanted: &str| modalities.iter().any(|modality| modality == wanted);
+                has("image") || has("audio") || (!modalities.is_empty() && !has("text"))
             });
-    if !chat_route || media_output {
+    if other_task || !chat_route || media_output {
         return None;
     }
     // Gemini lists media generators, embeddings, speech and live-audio
@@ -543,6 +559,18 @@ fn model_entry(config: &ProviderConfig, entry: &Value) -> Option<ModelObject> {
         metadata
             .entry("supports_vision".into())
             .or_insert(json!(inputs.iter().any(|input| input == "image")));
+    }
+    if matches!(
+        config.kind,
+        ProviderKind::Fireworks | ProviderKind::Together
+    ) {
+        copy(entry, "context_length", &mut metadata, "context_window");
+        copy(
+            entry,
+            "supports_image_input",
+            &mut metadata,
+            "supports_vision",
+        );
     }
     if metadata.get("supports_reasoning") == Some(&json!(false)) {
         metadata.insert("reasoning_efforts".into(), json!([]));
@@ -1379,6 +1407,14 @@ mod tests {
         assert!(kept(json!({"id": "x-ai/grok-4.7", "endpoints": ["/api/v1/chat/completions"], "architecture": {"output_modalities": ["text"]}})).is_some());
         assert!(kept(json!({"id": "z-ai/glm-5.3-flash:batch", "endpoints": []})).is_none());
         assert!(kept(json!({"id": "google/gemini-3-pro-image", "architecture": {"output_modalities": ["image", "text"]}})).is_none());
+        for output in ["embeddings", "video", "rerank"] {
+            assert!(
+                kept(json!({"id": "a/b", "architecture": {"output_modalities": [output]}}))
+                    .is_none(),
+                "{output}"
+            );
+        }
+        assert!(kept(json!({"id": "a/b", "architecture": {"output_modalities": []}})).is_some());
         assert!(kept(json!({"id": "openrouter/auto", "architecture": {"output_modalities": ["text", "image"]}})).is_some());
         // Other compatible servers list neither field.
         assert!(kept(json!({"id": "local-model"})).is_some());

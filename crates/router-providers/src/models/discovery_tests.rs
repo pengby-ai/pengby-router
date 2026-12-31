@@ -421,3 +421,58 @@ async fn gemini_lists_a_new_generation_and_drops_what_cannot_chat() {
         json!(["low", "medium", "high"])
     );
 }
+
+fn compatible(kind: &str, url: &str) -> ProviderConfig {
+    serde_json::from_value(json!({"kind":kind,"base_url":url,"allow_insecure_http":true})).unwrap()
+}
+
+#[tokio::test]
+async fn together_lists_its_chat_models_from_a_bare_list() {
+    let (url, _, task) = fixture(|_| {
+        (
+            200,
+            json!([
+                {"id":"moonshotai/Kimi-K3","type":"chat","context_length":262_144},
+                {"id":"a-new-mark","type":"omni"},
+                {"id":"no-mark"},
+                {"id":"flux","type":"image"},
+                {"id":"bge","type":"embedding"},
+                {"id":"guard","type":"moderation"},
+                {"id":"ranker","type":"rerank"},
+                {"id":"sonic","type":"audio"},
+                {"id":"veo","type":"video"},
+                {"id":"whisper","type":"transcribe"}
+            ]),
+        )
+    })
+    .await;
+    let models = from_adapter(compatible("together", &url)).await.unwrap();
+    task.abort();
+    let ids: Vec<_> = models.iter().map(|model| model.id.as_str()).collect();
+    assert_eq!(ids, ["a-new-mark", "moonshotai/Kimi-K3", "no-mark"]);
+    assert_eq!(models[1].metadata["context_window"], 262_144);
+}
+
+#[tokio::test]
+async fn fireworks_lists_only_models_that_chat_and_says_which_see() {
+    let (url, _, task) = fixture(|_| {
+        (
+            200,
+            json!({"data":[
+                {"id":"kimi","supports_chat":true,"supports_image_input":true,"context_length":262_144},
+                {"id":"text","supports_chat":true,"supports_image_input":false},
+                {"id":"unmarked"},
+                {"id":"embedder","supports_chat":false}
+            ]}),
+        )
+    })
+    .await;
+    let models = from_adapter(compatible("fireworks", &url)).await.unwrap();
+    task.abort();
+    let ids: Vec<_> = models.iter().map(|model| model.id.as_str()).collect();
+    assert_eq!(ids, ["kimi", "text", "unmarked"]);
+    assert_eq!(models[0].metadata["supports_vision"], true);
+    assert_eq!(models[0].metadata["context_window"], 262_144);
+    assert_eq!(models[1].metadata["supports_vision"], false);
+    assert!(!models[2].metadata.contains_key("supports_vision"));
+}

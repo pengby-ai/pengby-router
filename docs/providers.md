@@ -151,7 +151,8 @@ support and token limits — and explicit live metadata wins over family default
 capability flags decide its effort choices. OpenAI's catalog has no effort metadata, so documented
 model-family defaults live in `crates/router-providers/src/models.rs`; a newer GPT or `o` generation than
 the table names gets the newest family's levels, images and tools. A provider that publishes its own effort
-list needs no client changes.
+list needs no client changes. OpenRouter, Fireworks and Together mark the models that do not answer a chat
+(media, embeddings, rerankers, moderation), and those are left out.
 
 ## Reasoning
 
