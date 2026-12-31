@@ -482,6 +482,26 @@ async fn usage_counts_reasoning_and_cached_tokens_wherever_they_are_written() {
 }
 
 #[tokio::test]
+async fn the_price_openrouter_reports_stays_in_the_usage() {
+    let reported = |usage: Value| async move {
+        compatible(&[json!({"choices": [], "usage": usage})])
+            .await
+            .usage()
+            .unwrap()
+    };
+    let priced = reported(json!({"prompt_tokens": 10, "completion_tokens": 4, "total_tokens": 14, "cost": 0.00123, "is_byok": false})).await;
+    assert_eq!(priced["cost"], 0.00123);
+    // A free model costs nothing, which is not the same as saying nothing.
+    let free = reported(json!({"prompt_tokens": 10, "completion_tokens": 4, "cost": 0})).await;
+    assert_eq!(free["cost"], 0.0);
+    for unusable in [Value::Null, json!("0.1"), json!(-1)] {
+        let usage =
+            reported(json!({"prompt_tokens": 10, "completion_tokens": 4, "cost": unusable})).await;
+        assert!(usage.get("cost").is_none(), "{usage}");
+    }
+}
+
+#[tokio::test]
 async fn a_reasoning_object_reaches_providers_that_take_only_an_effort() {
     for (kind, model, reasoning, effort) in [
         (

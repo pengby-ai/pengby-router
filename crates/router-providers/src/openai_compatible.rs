@@ -529,6 +529,11 @@ fn parse_usage(value: &Value) -> Usage {
             .unwrap_or_else(|| prompt.saturating_add(completion)),
         prompt_tokens_details,
         completion_tokens_details: value.get("completion_tokens_details").cloned(),
+        // OpenRouter's own price for the request, in US dollars.
+        cost: value
+            .get("cost")
+            .and_then(Value::as_f64)
+            .filter(|cost| *cost >= 0.0),
     }
 }
 

@@ -218,6 +218,11 @@ impl StandardProvider {
 /// `OpenRouter`'s OpenAI-compatible endpoint.
 pub const OPENROUTER_BASE_URL: &str = "https://openrouter.ai/api/v1";
 
+/// Request fields the router does not model that `OpenRouter` documents:
+/// which upstreams may serve a request, and the key its prompt cache is kept
+/// under.
+const OPENROUTER_FIELDS: [&str; 2] = ["provider", "prompt_cache_key"];
+
 /// The providers a router without a configuration file looks for, in the
 /// order it lists them.
 pub const STANDARD_PROVIDERS: &[StandardProvider] = &[
@@ -663,6 +668,18 @@ impl ProviderConfig {
     /// Claude or Gemini reasoning from `OpenRouter` goes back through it.
     #[must_use]
     pub fn serves_every_reasoning_format(&self) -> bool {
+        self.is_openrouter()
+    }
+
+    /// Whether a request field the router does not model is sent to this
+    /// provider: every one with `allow_unknown_fields`, and otherwise only
+    /// `OpenRouter`'s own fields, to `OpenRouter`.
+    #[must_use]
+    pub fn takes_unknown_field(&self, field: &str) -> bool {
+        self.allow_unknown_fields || (self.is_openrouter() && OPENROUTER_FIELDS.contains(&field))
+    }
+
+    fn is_openrouter(&self) -> bool {
         self.base_url
             .as_deref()
             .and_then(|base| Url::parse(base).ok())

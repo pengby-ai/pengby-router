@@ -584,10 +584,16 @@ impl Router {
                 ));
                 continue;
             }
-            if !request.extra.is_empty() && !runtime.config.allow_unknown_fields {
+            let refused = request
+                .extra
+                .keys()
+                .filter(|field| !runtime.config.takes_unknown_field(field))
+                .cloned()
+                .collect::<Vec<_>>();
+            if !refused.is_empty() {
                 capability_failures.push(format!(
                     "{target}: unsupported request fields {}",
-                    request.extra.keys().cloned().collect::<Vec<_>>().join(", ")
+                    refused.join(", ")
                 ));
                 continue;
             }
@@ -1296,6 +1302,96 @@ mod tests {
                 )
                 .await
                 .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn openrouter_gets_its_own_fields_and_no_other_unknown_ones() {
+        use super::*;
+        /// Keeps the unmodeled fields of the last request it was sent.
+        #[derive(Default)]
+        struct Records(std::sync::Mutex<Vec<String>>);
+        #[async_trait]
+        impl ProviderAdapter for Records {
+            async fn stream(
+                &self,
+                _: &str,
+                request: ChatCompletionRequest,
+                _: crate::Capabilities,
+                _: Option<&SecretString>,
+                _: CancellationToken,
+            ) -> Result<EventStream, RouterError> {
+                *self.0.lock().unwrap() = request.extra.into_keys().collect();
+                Ok(Box::pin(futures::stream::iter([Ok(
+                    ProviderEvent::TextDelta {
+                        index: 0,
+                        text: "ok".into(),
+                    },
+                )])))
+            }
+        }
+        let config: AppConfig = serde_json::from_value(serde_json::json!({"providers":{
+            "openrouter":{"kind":"openai-compatible","base_url":"https://openrouter.ai/api/v1"},
+            "other":{"kind":"openai-compatible","base_url":"https://models.example/v1"}
+        }}))
+        .unwrap();
+        let records = Arc::new(Records::default());
+        let adapter = Arc::clone(&records) as Arc<dyn ProviderAdapter>;
+        let router = Router::with_provider_keys(
+            config,
+            HashMap::from([
+                ("openrouter".into(), adapter.clone()),
+                ("other".into(), adapter),
+            ]),
+            HashMap::from([
+                ("openrouter".into(), SecretString::from("k")),
+                ("other".into(), SecretString::from("k")),
+            ]),
+        )
+        .unwrap();
+        let ask = async |model: &str, extra: serde_json::Value| {
+            let mut body =
+                serde_json::json!({"model": model, "messages": [{"role":"user","content":"hi"}]});
+            body.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            router
+                .route(
+                    serde_json::from_value(body).unwrap(),
+                    None,
+                    CancellationToken::new(),
+                )
+                .await
+                .map(|_| ())
+        };
+        let routing = serde_json::json!({"provider": {"zdr": true, "data_collection": "deny"}, "prompt_cache_key": "chat-1"});
+        ask("openrouter/vendor/model", routing.clone())
+            .await
+            .unwrap();
+        assert_eq!(*records.0.lock().unwrap(), ["prompt_cache_key", "provider"]);
+        // Another provider refuses them, and OpenRouter what is not its own.
+        let error = ask("other/model", routing).await.unwrap_err();
+        assert!(
+            error
+                .body
+                .message
+                .contains("unsupported request fields prompt_cache_key, provider"),
+            "{}",
+            error.body.message
+        );
+        let error = ask(
+            "openrouter/vendor/model",
+            serde_json::json!({"provider": {"zdr": true}, "future_field": true}),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            error
+                .body
+                .message
+                .ends_with("unsupported request fields future_field."),
+            "{}",
+            error.body.message
         );
     }
 

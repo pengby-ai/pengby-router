@@ -405,6 +405,7 @@ fn gemini_usage(usage: &Value, writes_uncounted: bool) -> Usage {
             .unwrap_or(input.saturating_add(output)),
         prompt_tokens_details: Some(details),
         completion_tokens_details: Some(json!({"reasoning_tokens": thoughts})),
+        cost: None,
     }
 }
 

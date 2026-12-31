@@ -138,7 +138,7 @@ impl ProviderAdapter for BedrockAdapter {
                                 // Bedrock inputTokens excludes both cache reads and cache writes.
                                 let prompt = input.saturating_add(cached).saturating_add(written);
                                 yield ProviderEvent::Usage(Usage { prompt_tokens: prompt, completion_tokens: output, total_tokens: prompt.saturating_add(output),
-                                    prompt_tokens_details: Some(json!({"cached_tokens": cached, "cache_creation_input_tokens": written})), completion_tokens_details: None });
+                                    prompt_tokens_details: Some(json!({"cached_tokens": cached, "cache_creation_input_tokens": written})), completion_tokens_details: None, cost: None });
                             },
                             // A tool without parameters may stream no input at all; clients
                             // parse the arguments they gathered as JSON.

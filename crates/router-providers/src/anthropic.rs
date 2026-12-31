@@ -342,6 +342,7 @@ impl PromptUsage {
             completion_tokens_details: self
                 .thinking
                 .map(|thinking| json!({"reasoning_tokens": thinking})),
+            cost: None,
         }
     }
 }

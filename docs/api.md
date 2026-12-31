@@ -81,8 +81,11 @@ on), with the same values.
 - **Prompt caching:** an OpenRouter-style `cache_control` (`type`, optional `ttl`) on a message or content
   part is passed to Anthropic as its cache breakpoint.
 - **Streaming usage:** `stream_options.include_usage` adds the final usage chunk.
+- **Cost:** when the provider reports what it charged, as OpenRouter does, `usage.cost` carries that amount in
+  US dollars, streamed or not. Without a reported amount the field is absent.
 - **Unknown fields:** forwarded only by providers with `allow_unknown_fields = true`; native adapters
-  refuse them.
+  refuse them. OpenRouter's own `provider` (which upstreams may serve the request) and `prompt_cache_key` go
+  to a provider whose `base_url` is on `openrouter.ai` without that setting.
 
 A field that a target cannot represent is refused with a named `400` before the upstream call; nothing is
 silently dropped.

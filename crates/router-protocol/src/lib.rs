@@ -276,6 +276,10 @@ pub struct Usage {
     pub prompt_tokens_details: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub completion_tokens_details: Option<Value>,
+    /// What the provider says it charged for the request, in US dollars.
+    /// `OpenRouter` reports it; most providers leave it out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost: Option<f64>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -315,7 +319,7 @@ fn empty_object() -> Value {
 
 #[cfg(test)]
 mod tests {
-    use super::{ChatCompletionRequest, MessageContent};
+    use super::{ChatCompletionRequest, ChatCompletionResponse, MessageContent, Usage};
 
     #[test]
     fn retains_openrouter_extensions_and_unknown_fields() {
@@ -329,5 +333,27 @@ mod tests {
             request.messages[0].content,
             Some(MessageContent::Parts(_))
         ));
+    }
+
+    #[test]
+    fn usage_keeps_the_cost_a_provider_reports_and_adds_none() {
+        let usage: Usage = serde_json::from_str(
+            r#"{"prompt_tokens":10,"completion_tokens":2,"total_tokens":12,"cost":0.00123}"#,
+        )
+        .unwrap();
+        assert_eq!(usage.cost, Some(0.00123));
+        assert_eq!(serde_json::to_value(&usage).unwrap()["cost"], 0.00123);
+
+        let response: ChatCompletionResponse = serde_json::from_str(
+            r#"{"id":"a","object":"chat.completion","created":1,"model":"m","choices":[],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2,"cost":0}}"#,
+        )
+        .unwrap();
+        assert_eq!(response.usage.unwrap().cost, Some(0.0));
+
+        let silent: Usage =
+            serde_json::from_str(r#"{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}"#)
+                .unwrap();
+        assert_eq!(silent.cost, None);
+        assert!(serde_json::to_value(&silent).unwrap().get("cost").is_none());
     }
 }

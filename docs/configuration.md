@@ -210,7 +210,7 @@ serves `work/<model>`.
 | `auth_header` | `Authorization: Bearer` | A different header for the key, for example `x-api-key`; `authorization` switches Gemini to Bearer tokens for a Vertex AI access token; a Google API key still goes in `x-goog-api-key`. |
 | `auth_scheme` | unset | A prefix for a custom `auth_header`, for example `Bearer`. |
 | `capabilities` | the kind's defaults | The provider-wide [capability object](providers.md#models-and-capabilities). |
-| `allow_unknown_fields` | `false` | Accept request fields the router does not model for this provider and forward them; native adapters still refuse what they cannot translate. |
+| `allow_unknown_fields` | `false` | Accept request fields the router does not model for this provider and forward them; native adapters still refuse what they cannot translate. A provider at `openrouter.ai` takes OpenRouter's `provider` and `prompt_cache_key` either way. |
 | `allow_insecure_http` | `false` | Allow an `http://` base URL; meant for loopback tests. |
 | `connect_timeout_ms` | `5000` | TCP and TLS connection deadline. |
 | `stream_idle_timeout_ms` | `60000` | Longest silence allowed inside a stream. |

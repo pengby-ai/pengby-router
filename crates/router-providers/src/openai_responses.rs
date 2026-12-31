@@ -99,6 +99,7 @@ pub(crate) async fn stream(
                             total_tokens: usage["total_tokens"].as_u64().unwrap_or(input + output),
                             prompt_tokens_details: usage.get("input_tokens_details").cloned(),
                             completion_tokens_details: usage.get("output_tokens_details").cloned(),
+                            cost: None,
                         });
                     }
                     let reason = if event["type"] == "response.incomplete" {
