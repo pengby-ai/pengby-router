@@ -22,6 +22,7 @@ use router_protocol::{ChatCompletionRequest, ModelObject, Usage};
 use crate::{
     AppConfig, CircuitBreaker, CircuitState, ProviderConfig, ProviderKind, Requirements,
     RouterError,
+    circuit::CircuitPermit,
     config::split_target,
     observability::{DIRECT_ROUTE, RouteLabels, UpstreamFailure, UpstreamFailureCounters},
 };
@@ -590,32 +591,28 @@ impl Router {
                 ));
                 continue;
             }
-            let Some(circuit_permit) = runtime.breaker.allow() else {
-                last_retryable = Some(resting(&runtime.breaker));
-                continue;
-            };
-            progress.attempts += 1;
+            // A missing key is the router's own setup: no call is made, and an
+            // open circuit would only hide it.
             let selected_key = upstream_override.as_ref().or(runtime.server_key.as_deref());
             if selected_key.is_none() {
-                runtime.breaker.failure(circuit_permit);
                 last_retryable = Some(RouterError::unavailable(format!(
                     "provider {} has no configured API key",
                     runtime.provider
                 )));
                 continue;
             }
+            let Some(attempt) = Attempt::begin(&runtime.breaker) else {
+                last_retryable = Some(resting(&runtime.breaker));
+                continue;
+            };
+            progress.attempts += 1;
             // The first-event budget includes waiting for HTTP response headers.
             // An adapter may not yield a stream until headers arrive; timing only
             // stream.next() lets a busy upstream hold a request indefinitely.
             let deadline = tokio::time::Instant::now()
                 + Duration::from_millis(self.config.server.first_byte_timeout_ms);
             let result = tokio::select! {
-                () = cancel.cancelled() => {
-                    runtime.breaker.cancel(circuit_permit);
-                    return Err(RouterError::new(
-                        http::StatusCode::REQUEST_TIMEOUT, "request cancelled", "request_error", "request_cancelled",
-                    ));
-                },
+                () = cancel.cancelled() => return Err(cancelled()),
                 result = tokio::time::timeout_at(deadline, runtime.adapter.open_stream(
                     &runtime.model, request.clone(), capabilities, selected_key, cancel.child_token(),
                 )) => result.unwrap_or_else(|_| Err(RouterError::timeout(format!(
@@ -639,7 +636,7 @@ impl Router {
                 Err(error) if own_key && error.is_out_of_credit() => {
                     // Every request fails this way, and quickly, until the
                     // account is topped up: an open circuit would only hide why.
-                    runtime.breaker.cancel(circuit_permit);
+                    drop(attempt);
                     self.out_of_credit
                         .insert(runtime.provider.clone(), std::time::Instant::now());
                     last_retryable = Some(error);
@@ -648,26 +645,28 @@ impl Router {
                 Err(error)
                     if error.retryable && !error.ambiguous && upstream_override.is_none() =>
                 {
-                    runtime.breaker.failure(circuit_permit);
+                    attempt.failed();
                     last_retryable = Some(error);
                     continue;
                 }
                 Err(error) => {
                     if error.retryable || error.status.is_server_error() {
-                        runtime.breaker.failure(circuit_permit);
+                        attempt.failed();
+                    } else if error.upstream_failure.is_some() {
+                        // The provider answered, if only to refuse.
+                        attempt.succeeded();
                     } else {
-                        runtime.breaker.success(circuit_permit);
+                        // Refused here, before any call.
+                        drop(attempt);
                     }
                     return Err(self.with_listed_alternatives(error, &target));
                 }
             };
             let first = tokio::select! {
-                () = cancel.cancelled() => {
-                    runtime.breaker.cancel(circuit_permit);
-                    return Err(RouterError::new(
-                        http::StatusCode::REQUEST_TIMEOUT, "request cancelled", "request_error", "request_cancelled",
-                    ));
-                },
+                // Adapters end their stream when cancelled, which must not
+                // read as an empty one.
+                biased;
+                () = cancel.cancelled() => return Err(cancelled()),
                 first = tokio::time::timeout_at(deadline, stream.next()) => first,
             };
             let first = first
@@ -691,7 +690,7 @@ impl Router {
             let first = match first {
                 Ok(Some(Ok(event))) => event,
                 Ok(Some(Err(error))) if own_key && error.is_out_of_credit() => {
-                    runtime.breaker.cancel(circuit_permit);
+                    drop(attempt);
                     self.out_of_credit
                         .insert(runtime.provider.clone(), std::time::Instant::now());
                     last_retryable = Some(with_request_id(error));
@@ -700,20 +699,20 @@ impl Router {
                 Ok(Some(Err(error)))
                     if error.retryable && !error.ambiguous && upstream_override.is_none() =>
                 {
-                    runtime.breaker.failure(circuit_permit);
+                    attempt.failed();
                     last_retryable = Some(with_request_id(error));
                     continue;
                 }
                 Ok(Some(Err(error))) => {
                     if error.retryable || error.status.is_server_error() {
-                        runtime.breaker.failure(circuit_permit);
+                        attempt.failed();
                     } else {
-                        runtime.breaker.success(circuit_permit);
+                        attempt.succeeded();
                     }
                     return Err(self.with_listed_alternatives(with_request_id(error), &target));
                 }
                 Ok(None) => {
-                    runtime.breaker.failure(circuit_permit);
+                    attempt.failed();
                     last_retryable = Some(with_request_id(RouterError::upstream(
                         http::StatusCode::BAD_GATEWAY,
                         format!("provider {} returned an empty stream", runtime.provider),
@@ -721,14 +720,14 @@ impl Router {
                     continue;
                 }
                 Err(_) => {
-                    runtime.breaker.failure(circuit_permit);
+                    attempt.failed();
                     return Err(with_request_id(RouterError::timeout(format!(
                         "provider {} did not produce a first event before the deadline",
                         runtime.provider
                     ))));
                 }
             };
-            runtime.breaker.success(circuit_permit);
+            attempt.succeeded();
             if own_key {
                 self.out_of_credit.remove(&runtime.provider);
             }
@@ -741,9 +740,12 @@ impl Router {
                     match item {
                         Ok(event) => yield event,
                         Err(error) => {
-                            breaker.stream_failure();
-                            failures.record(&stream_labels, stream_failure(&error));
-                            Err(error)?;
+                            // A stream its caller cut says nothing about the provider.
+                            if !cancel.is_cancelled() {
+                                breaker.stream_failure();
+                                failures.record(&stream_labels, stream_failure(&error));
+                            }
+                            Err(for_key(error, own_key))?;
                         }
                     }
                 }
@@ -806,6 +808,54 @@ impl Router {
             breaker,
         })
     }
+}
+
+/// One upstream call's hold on its target's circuit. The server drops a
+/// request whose client hung up wherever it waits, so a call never settled is
+/// released as a cancelled one: a hold kept forever would refuse the target as
+/// half-open, or keep its circuit from opening, until the router restarts.
+struct Attempt {
+    breaker: Arc<CircuitBreaker>,
+    permit: Option<CircuitPermit>,
+}
+
+impl Attempt {
+    /// `None` while the circuit holds requests back.
+    fn begin(breaker: &Arc<CircuitBreaker>) -> Option<Self> {
+        Some(Self {
+            permit: Some(breaker.allow()?),
+            breaker: Arc::clone(breaker),
+        })
+    }
+
+    fn succeeded(mut self) {
+        if let Some(permit) = self.permit.take() {
+            self.breaker.success(permit);
+        }
+    }
+
+    fn failed(mut self) {
+        if let Some(permit) = self.permit.take() {
+            self.breaker.failure(permit);
+        }
+    }
+}
+
+impl Drop for Attempt {
+    fn drop(&mut self) {
+        if let Some(permit) = self.permit.take() {
+            self.breaker.cancel(permit);
+        }
+    }
+}
+
+fn cancelled() -> RouterError {
+    RouterError::new(
+        http::StatusCode::REQUEST_TIMEOUT,
+        "request cancelled",
+        "request_error",
+        "request_cancelled",
+    )
 }
 
 /// How long a refusal for want of credit counts against a provider that
@@ -1604,6 +1654,259 @@ mod tests {
             "{}",
             error.body.message
         );
+    }
+
+    /// What an attempt meets at the provider in the circuit tests below.
+    #[derive(Clone, Copy)]
+    enum Meets {
+        SilentHeaders,
+        SilentStream,
+        Failure,
+        LocalRefusal,
+        Answer,
+        BrokenStream,
+        StreamUntilCancelled,
+        CreditGoneMidStream,
+    }
+
+    struct Scripted(Mutex<Meets>);
+
+    #[async_trait::async_trait]
+    impl super::ProviderAdapter for Scripted {
+        async fn stream(
+            &self,
+            _: &str,
+            _: router_protocol::ChatCompletionRequest,
+            _: crate::Capabilities,
+            _: Option<&secrecy::SecretString>,
+            cancel: tokio_util::sync::CancellationToken,
+        ) -> Result<super::EventStream, crate::RouterError> {
+            let meets = *self.0.lock().unwrap();
+            let text = Ok(super::ProviderEvent::TextDelta {
+                index: 0,
+                text: "ok".into(),
+            });
+            let failure = crate::RouterError::upstream(http::StatusCode::BAD_GATEWAY, "down")
+                .with_upstream_failure(crate::UpstreamFailure::ServerStatus);
+            match meets {
+                Meets::SilentHeaders => std::future::pending().await,
+                Meets::SilentStream => Ok(Box::pin(futures::stream::pending())),
+                Meets::Failure => Err(failure),
+                Meets::LocalRefusal => Err(crate::RouterError::invalid(
+                    "this provider has no such field",
+                    "field",
+                )),
+                Meets::Answer => Ok(Box::pin(futures::stream::iter([text]))),
+                Meets::BrokenStream => Ok(Box::pin(futures::stream::iter([text, Err(failure)]))),
+                // What the adapters do: the stream ends once it is cancelled.
+                Meets::StreamUntilCancelled => {
+                    Ok(Box::pin(futures::stream::poll_fn(move |context| {
+                        let cancelled = std::pin::pin!(cancel.cancelled());
+                        std::future::Future::poll(cancelled, context).map(|()| None)
+                    })))
+                }
+                Meets::CreditGoneMidStream => Ok(Box::pin(futures::stream::iter([
+                    text,
+                    Err(crate::RouterError::new(
+                        http::StatusCode::PAYMENT_REQUIRED,
+                        "The provider account behind this key has run out of credit.",
+                        "upstream_error",
+                        crate::PROVIDER_OUT_OF_CREDIT,
+                    )),
+                ]))),
+            }
+        }
+    }
+
+    /// A router with one provider whose circuit opens at once and never
+    /// holds a probe back, so each state is reached without waiting.
+    fn scripted(meets: Meets, failure_threshold: u32) -> (Arc<Scripted>, super::Router) {
+        let adapter = Arc::new(Scripted(Mutex::new(meets)));
+        let config: crate::AppConfig = serde_json::from_value(serde_json::json!({
+            "providers": {"p": {"kind": "openai-compatible", "base_url": "https://example.test/v1"}}
+        }))
+        .unwrap();
+        let router = super::Router::with_provider_keys(
+            config,
+            HashMap::from([(
+                "p".into(),
+                adapter.clone() as Arc<dyn super::ProviderAdapter>,
+            )]),
+            HashMap::from([("p".into(), secrecy::SecretString::from("k"))]),
+        )
+        .unwrap();
+        router.breakers.insert(
+            "p/*".into(),
+            Arc::new(crate::CircuitBreaker::new(
+                failure_threshold,
+                std::time::Duration::ZERO,
+            )),
+        );
+        (adapter, router)
+    }
+
+    async fn ask(router: &super::Router) -> Result<super::RoutedStream, crate::RouterError> {
+        let request = serde_json::from_value(serde_json::json!({
+            "model": "p/m", "messages": [{"role": "user", "content": "hi"}]
+        }))
+        .unwrap();
+        router
+            .route(request, None, tokio_util::sync::CancellationToken::new())
+            .await
+    }
+
+    fn circuit(router: &super::Router) -> crate::CircuitState {
+        router.circuit_states()[0].1
+    }
+
+    #[tokio::test]
+    async fn a_client_that_hangs_up_while_waiting_gives_its_circuit_probe_back() {
+        for waits in [Meets::SilentHeaders, Meets::SilentStream] {
+            let (adapter, router) = scripted(Meets::Failure, 1);
+            assert!(ask(&router).await.is_err());
+            assert_eq!(circuit(&router), crate::CircuitState::Open);
+            // The probe's client goes away: the server drops the request where it waits.
+            *adapter.0.lock().unwrap() = waits;
+            let hung_up =
+                tokio::time::timeout(std::time::Duration::from_millis(20), ask(&router)).await;
+            assert!(hung_up.is_err(), "the probe must still be waiting");
+            assert_eq!(circuit(&router), crate::CircuitState::Open);
+            // The next request probes again, and the answer closes the circuit.
+            *adapter.0.lock().unwrap() = Meets::Answer;
+            assert!(ask(&router).await.is_ok());
+            assert_eq!(circuit(&router), crate::CircuitState::Closed);
+        }
+    }
+
+    #[tokio::test]
+    async fn clients_that_hang_up_do_not_keep_a_failing_circuit_closed() {
+        let (adapter, router) = scripted(Meets::SilentHeaders, 2);
+        let hung_up =
+            tokio::time::timeout(std::time::Duration::from_millis(20), ask(&router)).await;
+        assert!(hung_up.is_err());
+        *adapter.0.lock().unwrap() = Meets::Failure;
+        for _ in 0..2 {
+            assert!(ask(&router).await.is_err());
+        }
+        assert_eq!(circuit(&router), crate::CircuitState::Open);
+    }
+
+    #[tokio::test]
+    async fn a_request_refused_before_the_provider_says_nothing_about_its_circuit() {
+        let (adapter, router) = scripted(Meets::Failure, 2);
+        assert!(ask(&router).await.is_err());
+        // Failures on both sides of a local refusal are still in a row.
+        *adapter.0.lock().unwrap() = Meets::LocalRefusal;
+        assert!(ask(&router).await.is_err());
+        *adapter.0.lock().unwrap() = Meets::Failure;
+        assert!(ask(&router).await.is_err());
+        assert_eq!(circuit(&router), crate::CircuitState::Open);
+        // Nor does one close an open circuit, or use up its probe.
+        *adapter.0.lock().unwrap() = Meets::LocalRefusal;
+        assert!(ask(&router).await.is_err());
+        assert_eq!(circuit(&router), crate::CircuitState::Open);
+        *adapter.0.lock().unwrap() = Meets::Answer;
+        assert!(ask(&router).await.is_ok());
+        assert_eq!(circuit(&router), crate::CircuitState::Closed);
+    }
+
+    #[tokio::test]
+    async fn a_missing_key_is_named_on_every_request_and_is_not_an_upstream_call() {
+        let (_, mut router) = scripted(Meets::Answer, 1);
+        router.provider_keys.clear();
+        for _ in 0..4 {
+            let request = serde_json::from_value(serde_json::json!({
+                "model": "p/m", "messages": [{"role": "user", "content": "hi"}]
+            }))
+            .unwrap();
+            let Err(failure) = router
+                .route_with_context(request, None, tokio_util::sync::CancellationToken::new())
+                .await
+            else {
+                panic!("a provider without a key cannot answer")
+            };
+            assert_eq!(
+                failure.error.body.message,
+                "provider p has no configured API key"
+            );
+            assert_eq!(failure.attempts, 0);
+        }
+        assert_eq!(circuit(&router), crate::CircuitState::Closed);
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_wait_never_reads_as_an_empty_stream() {
+        // Both sides of the wait are ready at once, so try it often enough
+        // that picking either at random would show.
+        for _ in 0..40 {
+            let (_, router) = scripted(Meets::StreamUntilCancelled, 1);
+            let request = serde_json::from_value(serde_json::json!({
+                "model": "p/m", "messages": [{"role": "user", "content": "hi"}]
+            }))
+            .unwrap();
+            let cancel = tokio_util::sync::CancellationToken::new();
+            cancel.cancel();
+            let error = router.route(request, None, cancel).await.err().unwrap();
+            assert_eq!(error.body.code, "request_cancelled");
+            assert!(router.upstream_failures().iter().all(|(_, _, n)| *n == 0));
+            assert_eq!(circuit(&router), crate::CircuitState::Closed);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_refusal_inside_a_stream_is_worded_for_whoever_holds_the_key() {
+        use futures::StreamExt as _;
+        let own = "The provider account behind this key has run out of credit.";
+        for (key, message) in [
+            (None, super::OWN_ACCOUNT_OUT_OF_CREDIT),
+            (Some("theirs"), own),
+        ] {
+            let (_, router) = scripted(Meets::CreditGoneMidStream, 1);
+            let request = serde_json::from_value(serde_json::json!({
+                "model": "p/m", "messages": [{"role": "user", "content": "hi"}]
+            }))
+            .unwrap();
+            let mut answer = router
+                .route(
+                    request,
+                    key.map(secrecy::SecretString::from),
+                    tokio_util::sync::CancellationToken::new(),
+                )
+                .await
+                .unwrap();
+            assert!(answer.stream.next().await.unwrap().is_ok());
+            let error = answer.stream.next().await.unwrap().unwrap_err();
+            assert_eq!(error.body.message, message);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_stream_its_caller_cancelled_is_not_an_upstream_failure() {
+        use futures::StreamExt as _;
+        for cancelled in [false, true] {
+            let (_, router) = scripted(Meets::BrokenStream, 1);
+            let request = serde_json::from_value(serde_json::json!({
+                "model": "p/m", "messages": [{"role": "user", "content": "hi"}]
+            }))
+            .unwrap();
+            let cancel = tokio_util::sync::CancellationToken::new();
+            let mut answer = router.route(request, None, cancel.clone()).await.unwrap();
+            assert!(answer.stream.next().await.unwrap().is_ok());
+            if cancelled {
+                cancel.cancel();
+            }
+            assert!(answer.stream.next().await.unwrap().is_err());
+            let counted: u64 = router.upstream_failures().iter().map(|(_, _, n)| n).sum();
+            assert_eq!(counted, u64::from(!cancelled));
+            assert_eq!(
+                circuit(&router),
+                if cancelled {
+                    crate::CircuitState::Closed
+                } else {
+                    crate::CircuitState::Open
+                }
+            );
+        }
     }
 
     #[test]

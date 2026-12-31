@@ -32,7 +32,8 @@ name is everything before the first `/`, and the rest is sent upstream unchanged
 - Fallback to the next target happens only for a connection failure, `408`, `429` or `5xx` **before the
   first event** reached the client. A stream that has started is never retried.
 - Each target has a circuit breaker: three failures open it for 30 seconds, then one probe request decides
-  whether it closes. Exact models that are not declared share one breaker per provider.
+  whether it closes. Exact models that are not declared share one breaker per provider. Requests refused
+  before they reach the provider, and requests the client gave up on, count neither way.
 
 ## Request headers
 
