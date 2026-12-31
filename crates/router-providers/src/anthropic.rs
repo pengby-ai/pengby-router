@@ -2,7 +2,6 @@ use std::collections::BTreeMap;
 
 use async_stream::try_stream;
 use async_trait::async_trait;
-use futures::StreamExt;
 use router_core::{
     Capabilities, EventStream, ProviderAdapter, ProviderConfig, ProviderEvent, ProviderStream,
     RouterError,
@@ -14,7 +13,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{
     attachment::{parse_data_url, prepare_pdf_fallback},
-    sse::{request_error, upstream_request_id},
+    sse::{request_error, stream_error_as, upstream_request_id},
     transport::ProviderTransport,
 };
 
@@ -120,6 +119,8 @@ impl ProviderAdapter for AnthropicAdapter {
             let mut thinking = std::collections::HashMap::<u32, String>::new();
             let mut prompt = PromptUsage::default();
             let mut output_tokens = 0;
+            let mut calls = BTreeMap::<u32, StreamedCall>::new();
+            let mut finished = false;
             while let Some(event) = source.next().await {
                 let event = event?;
                 match event.get("type").and_then(Value::as_str).unwrap_or_default() {
@@ -152,14 +153,22 @@ impl ProviderAdapter for AnthropicAdapter {
                                     "index": block_index, "data": data
                                 }) };
                             },
-                            "tool_use" => yield ProviderEvent::ToolCallDelta {
-                                choice_index: 0,
-                                tool_index: block_index,
-                                id: block.get("id").and_then(Value::as_str).map(str::to_owned),
-                                kind: "function".into(),
-                                name: block.get("name").and_then(Value::as_str).map(str::to_owned),
-                                arguments: Some(String::new()),
-                            },
+                            "tool_use" => {
+                                let tool_index = u32::try_from(calls.len()).unwrap_or(u32::MAX);
+                                calls.insert(block_index, StreamedCall {
+                                    tool_index,
+                                    input: block.get("input").cloned().unwrap_or_default(),
+                                    written: false,
+                                });
+                                yield ProviderEvent::ToolCallDelta {
+                                    choice_index: 0,
+                                    tool_index,
+                                    id: block.get("id").and_then(Value::as_str).map(str::to_owned),
+                                    kind: "function".into(),
+                                    name: block.get("name").and_then(Value::as_str).map(str::to_owned),
+                                    arguments: Some(String::new()),
+                                };
+                            }
                             _ => {}
                         }
                     }
@@ -185,15 +194,41 @@ impl ProviderAdapter for AnthropicAdapter {
                                     "signature": signature
                                 }) };
                             },
-                            "input_json_delta" => yield ProviderEvent::ToolCallDelta {
+                            // The input of a tool Anthropic runs itself has no call here.
+                            "input_json_delta" => if let Some(call) = calls.get_mut(&block_index)
+                                && let Some(json) = delta.get("partial_json").and_then(Value::as_str)
+                            {
+                                call.written |= !json.trim().is_empty();
+                                yield ProviderEvent::ToolCallDelta {
+                                    choice_index: 0,
+                                    tool_index: call.tool_index,
+                                    id: None,
+                                    kind: "function".into(),
+                                    name: None,
+                                    arguments: Some(json.to_owned()),
+                                };
+                            },
+                            _ => {}
+                        }
+                    }
+                    "content_block_stop" => {
+                        let block_index = event
+                            .get("index")
+                            .and_then(Value::as_u64)
+                            .and_then(|value| u32::try_from(value).ok())
+                            .unwrap_or(0);
+                        // Claude writes nothing for a tool without parameters; clients parse
+                        // the arguments they gathered as JSON.
+                        if let Some(call) = calls.get(&block_index).filter(|call| !call.written) {
+                            let input = if call.input.is_object() { call.input.to_string() } else { "{}".into() };
+                            yield ProviderEvent::ToolCallDelta {
                                 choice_index: 0,
-                                tool_index: block_index,
+                                tool_index: call.tool_index,
                                 id: None,
                                 kind: "function".into(),
                                 name: None,
-                                arguments: delta.get("partial_json").and_then(Value::as_str).map(str::to_owned),
-                            },
-                            _ => {}
+                                arguments: Some(input),
+                            };
                         }
                     }
                     "message_delta" => {
@@ -204,16 +239,20 @@ impl ProviderAdapter for AnthropicAdapter {
                         }
                         yield ProviderEvent::Usage(prompt.usage(output_tokens));
                         if let Some(reason) = event.pointer("/delta/stop_reason").and_then(Value::as_str) {
+                            finished = true;
                             yield ProviderEvent::Finish { index: 0, reason: normalize_finish(reason).into() };
                         }
                     }
-                    "error" => Err(RouterError::upstream(
-                        http::StatusCode::BAD_GATEWAY,
-                        "Anthropic stream returned an error event",
-                    )
-                    .with_upstream_detail(router_core::detail::from_error_value(&event)))?,
+                    "message_stop" => finished = true,
+                    "error" => {
+                        let kind = event.pointer("/error/type").and_then(Value::as_str).unwrap_or_default();
+                        Err(stream_error_as(&event, error_status(kind).map(|status| (status, kind))))?;
+                    }
                     _ => {}
                 }
+            }
+            if !finished && let Some(error) = source.cut_short() {
+                Err(error)?;
             }
         });
         Ok(ProviderStream {
@@ -221,6 +260,34 @@ impl ProviderAdapter for AnthropicAdapter {
             upstream_request_id,
         })
     }
+}
+
+/// A tool call as its block streams in.
+struct StreamedCall {
+    /// Its place among the calls. Blocks count Claude's thinking and words
+    /// too, and clients gather calls into a list by this number.
+    tool_index: u32,
+    /// The input its block began with, empty unless it came whole.
+    input: Value,
+    written: bool,
+}
+
+/// The HTTP status Anthropic documents for an error type, which is all an
+/// error inside a stream says.
+fn error_status(kind: &str) -> Option<u16> {
+    Some(match kind {
+        "invalid_request_error" => 400,
+        "authentication_error" => 401,
+        "billing_error" => 402,
+        "permission_error" => 403,
+        "not_found_error" => 404,
+        "request_too_large" => 413,
+        "rate_limit_error" => 429,
+        "api_error" => 500,
+        "timeout_error" => 504,
+        "overloaded_error" => 529,
+        _ => return None,
+    })
 }
 
 /// Anthropic's prompt counters. `input_tokens` excludes both cache reads and cache writes, which are billed at their
@@ -234,6 +301,8 @@ struct PromptUsage {
     cache_read: u64,
     cache_write: u64,
     cache_write_1h: u64,
+    /// Output tokens spent thinking, where Anthropic counts them apart.
+    thinking: Option<u64>,
 }
 
 impl PromptUsage {
@@ -251,6 +320,7 @@ impl PromptUsage {
         if let Some(one_hour) = count("/cache_creation/ephemeral_1h_input_tokens") {
             self.cache_write_1h = one_hour.min(self.cache_write);
         }
+        self.thinking = count("/output_tokens_details/thinking_tokens").or(self.thinking);
     }
 
     fn usage(self, output_tokens: u64) -> Usage {
@@ -269,7 +339,9 @@ impl PromptUsage {
                     "cache_creation_1h_input_tokens": self.cache_write_1h,
                 })
             }),
-            completion_tokens_details: None,
+            completion_tokens_details: self
+                .thinking
+                .map(|thinking| json!({"reasoning_tokens": thinking})),
         }
     }
 }
@@ -1024,7 +1096,7 @@ fn copy_number(body: &mut Value, key: &str, value: Option<f64>) {
 fn normalize_finish(reason: &str) -> &str {
     match reason {
         "tool_use" => "tool_calls",
-        "max_tokens" => "length",
+        "max_tokens" | "model_context_window_exceeded" => "length",
         "end_turn" | "stop_sequence" => "stop",
         "refusal" => "content_filter",
         other => other,

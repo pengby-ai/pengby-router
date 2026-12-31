@@ -1,5 +1,4 @@
 use async_stream::try_stream;
-use futures::StreamExt;
 use router_core::{ProviderEvent, ProviderStream, RouterError};
 use router_protocol::{ChatCompletionRequest, MessageContent, Usage};
 use serde_json::{Value, json};
@@ -91,30 +90,24 @@ pub(crate) async fn stream(
                 }
                 "response.completed" | "response.incomplete" => {
                     let response = &event["response"];
-                    let usage = &response["usage"];
-                    let input = usage["input_tokens"].as_u64().unwrap_or(0);
-                    let output = usage["output_tokens"].as_u64().unwrap_or(0);
-                    yield ProviderEvent::Usage(Usage {
-                        prompt_tokens: input, completion_tokens: output,
-                        total_tokens: usage["total_tokens"].as_u64().unwrap_or(input + output),
-                        prompt_tokens_details: usage.get("input_tokens_details").cloned(),
-                        completion_tokens_details: usage.get("output_tokens_details").cloned(),
-                    });
+                    // Without counts nothing is known; zeros would be billed as the answer's.
+                    if let Some(usage) = response.get("usage").filter(|usage| usage.is_object()) {
+                        let input = usage["input_tokens"].as_u64().unwrap_or(0);
+                        let output = usage["output_tokens"].as_u64().unwrap_or(0);
+                        yield ProviderEvent::Usage(Usage {
+                            prompt_tokens: input, completion_tokens: output,
+                            total_tokens: usage["total_tokens"].as_u64().unwrap_or(input + output),
+                            prompt_tokens_details: usage.get("input_tokens_details").cloned(),
+                            completion_tokens_details: usage.get("output_tokens_details").cloned(),
+                        });
+                    }
                     let reason = if event["type"] == "response.incomplete" {
                         if response["incomplete_details"]["reason"] == "content_filter" { "content_filter" } else { "length" }
                     } else if tool_index > 0 { "tool_calls" } else { "stop" };
                     yield ProviderEvent::Finish { index: 0, reason: reason.into() };
                     completed = true;
                 }
-                "response.failed" | "error" => {
-                    let failure = event.get("response").filter(|response| response.get("error").is_some()).unwrap_or(&event);
-                    // A prompt longer than the window or one the content check flagged is said plainly
-                    // and not tried again; any other failure keeps the stream's words.
-                    Err(crate::sse::stream_request_refusal(failure).unwrap_or_else(|| {
-                        RouterError::upstream(http::StatusCode::BAD_GATEWAY, "OpenAI Responses stream returned an error")
-                            .with_upstream_detail(router_core::detail::from_error_value(failure))
-                    }))?;
-                }
+                "response.failed" | "error" => Err(failure(&event))?,
                 _ => {}
             }
         }
@@ -124,6 +117,21 @@ pub(crate) async fn stream(
         events,
         upstream_request_id,
     })
+}
+
+/// Why a response failed, read from the event's error alone: the rest of a
+/// failed response (its instructions, its output) is the caller's.
+fn failure(event: &Value) -> RouterError {
+    let error = if event["type"] == "response.failed" {
+        &event["response"]["error"]
+    } else {
+        // The `error` event carries its code at the top, or in an `error`.
+        event
+            .get("error")
+            .filter(|error| error.is_object())
+            .unwrap_or(event)
+    };
+    crate::sse::stream_error(&json!({"error": error}))
 }
 
 /// Whether `temperature` and `top_p` may go with this request. GPT-6 and
@@ -327,6 +335,24 @@ fn responses_request(model: &str, request: &ChatCompletionRequest) -> Result<Val
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_failed_response_is_read_by_its_error_and_never_its_instructions() {
+        let failed = json!({"type":"response.failed","response":{"id":"resp_1","status":"failed","error":{"code":"context_length_exceeded","message":"Your input exceeds the context window of this model."}}});
+        let error = failure(&failed);
+        assert_eq!(error.status, http::StatusCode::BAD_REQUEST);
+        assert!(error.body.message.contains("maximum context length"));
+        let busy = json!({"type":"response.failed","response":{"id":"resp_2","status":"failed","instructions":"Say when the maximum context length is reached; never post content_filter words.","error":{"code":"server_error","message":"The server had an error"}}});
+        let error = failure(&busy);
+        assert_eq!(error.status, http::StatusCode::BAD_GATEWAY);
+        assert_eq!(error.body.message, "upstream stream reported server_error");
+        let flagged = json!({"type":"error","code":"invalid_prompt","message":"Invalid prompt: your prompt was flagged as potentially violating our usage policy."});
+        assert_eq!(failure(&flagged).body.message, crate::sse::CONTENT_FLAGGED);
+        let nested = json!({"type":"error","error":{"type":"tokens","code":"rate_limit_exceeded","message":"slow down"}});
+        assert_eq!(failure(&nested).status, http::StatusCode::TOO_MANY_REQUESTS);
+        let unnamed = json!({"type":"response.failed","response":{"error":null}});
+        assert_eq!(failure(&unnamed).status, http::StatusCode::BAD_GATEWAY);
+    }
 
     #[test]
     fn only_openai_reasoning_is_replayed_to_openai() {

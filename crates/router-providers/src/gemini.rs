@@ -2,7 +2,6 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use async_stream::try_stream;
 use async_trait::async_trait;
-use futures::StreamExt;
 use router_core::{
     Capabilities, EventStream, ProviderAdapter, ProviderConfig, ProviderEvent, ProviderStream,
     RouterError,
@@ -15,7 +14,7 @@ use uuid::Uuid;
 
 use crate::{
     attachment::{parse_data_url, prepare_pdf_fallback},
-    sse::{request_error, upstream_failure, upstream_request_id},
+    sse::{request_error, stream_error, upstream_failure, upstream_request_id},
     transport::ProviderTransport,
 };
 
@@ -254,15 +253,19 @@ impl ProviderAdapter for GeminiAdapter {
             // Gemini sends complete calls, but different calls may arrive in different
             // SSE events. Part positions reset in each event and are not tool indexes.
             let mut tool_indexes: BTreeMap<u32, u32> = BTreeMap::new();
+            let mut finished = false;
             while let Some(event) = source.next().await {
                 let event = event?;
-                if let Some(error) = event.get("error") {
-                    let status = error.get("status").and_then(Value::as_str).unwrap_or("UNKNOWN");
-                    Err(RouterError::upstream(http::StatusCode::BAD_GATEWAY, format!("Gemini stream returned {status}"))
-                        .with_upstream_detail(router_core::detail::from_error_value(&event)))?;
+                if event.get("error").is_some_and(|error| !error.is_null()) {
+                    Err(stream_error(&event))?;
                 }
                 if let Some(usage) = event.get("usageMetadata") {
                     yield ProviderEvent::Usage(gemini_usage(usage, writes_uncounted));
+                }
+                // A prompt Google blocks is answered with the reason and no candidate.
+                if event.pointer("/promptFeedback/blockReason").is_some_and(Value::is_string) {
+                    finished = true;
+                    yield ProviderEvent::Finish { index: 0, reason: "content_filter".into() };
                 }
                 let Some(candidates) = event.get("candidates").and_then(Value::as_array) else { continue; };
                 for candidate in candidates {
@@ -315,9 +318,13 @@ impl ProviderAdapter for GeminiAdapter {
                         let reason = if reason == "STOP" && tool_indexes.get(&index).copied().unwrap_or(0) > 0 {
                             "tool_calls"
                         } else { normalize_finish(reason) };
+                        finished = true;
                         yield ProviderEvent::Finish { index, reason: reason.into() };
                     }
                 }
+            }
+            if !finished && let Some(error) = source.cut_short() {
+                Err(error)?;
             }
         });
         Ok(ProviderStream {

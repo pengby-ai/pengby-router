@@ -1,6 +1,5 @@
 use async_stream::try_stream;
 use async_trait::async_trait;
-use futures::StreamExt;
 use router_core::{
     Capabilities, EventStream, ProviderAdapter, ProviderConfig, ProviderEvent, ProviderKind,
     ProviderStream, RouterError,
@@ -133,6 +132,8 @@ impl ProviderAdapter for OpenAiCompatibleAdapter {
         let upstream_request_id = upstream_request_id(response.headers());
         let mut source = self.transport.sse(response, cancel);
         let events = Box::pin(try_stream! {
+            let mut finished = false;
+            let mut places = std::collections::HashMap::<u32, CallPlaces>::new();
             while let Some(value) = source.next().await {
                 let value = value?;
                 if value.get("error").is_some_and(|error| !error.is_null()) {
@@ -150,6 +151,12 @@ impl ProviderAdapter for OpenAiCompatibleAdapter {
                         .and_then(Value::as_u64)
                         .and_then(|value| u32::try_from(value).ok())
                         .unwrap_or(0);
+                    // Moonshot reports usage on the last choice.
+                    if value.get("usage").is_none_or(Value::is_null)
+                        && let Some(usage) = choice.get("usage").filter(|usage| usage.is_object())
+                    {
+                        yield ProviderEvent::Usage(parse_usage(usage));
+                    }
                     let delta = choice.get("delta").unwrap_or(&Value::Null);
                     match delta.get("content") {
                         Some(Value::String(text)) => {
@@ -167,10 +174,19 @@ impl ProviderAdapter for OpenAiCompatibleAdapter {
                         }
                         _ => {}
                     }
-                    let text = delta
-                        .get("reasoning")
-                        .or_else(|| delta.get("reasoning_content"))
-                        .and_then(Value::as_str);
+                    // What the model says when it declines, in place of content.
+                    if let Some(refusal) = delta.get("refusal").and_then(Value::as_str) {
+                        yield ProviderEvent::TextDelta { index, text: refusal.to_owned() };
+                    }
+                    // Some servers send both fields and fill only one.
+                    let texts = ["reasoning", "reasoning_content"]
+                        .map(|field| delta.get(field).and_then(Value::as_str));
+                    let text = texts
+                        .iter()
+                        .flatten()
+                        .find(|text| !text.is_empty())
+                        .or_else(|| texts.iter().flatten().next())
+                        .copied();
                     let details = delta.get("reasoning_details").and_then(Value::as_array);
                     match (text, details) {
                         // One chunk with both: the details carry the same text, so they travel together.
@@ -188,12 +204,11 @@ impl ProviderAdapter for OpenAiCompatibleAdapter {
                     }
                     if let Some(calls) = delta.get("tool_calls").and_then(Value::as_array) {
                         for call in calls {
-                            let tool_index = call
-                                .get("index")
-                                .and_then(Value::as_u64)
-                                .and_then(|value| u32::try_from(value).ok())
-                                .unwrap_or(0);
-                            let kind = call.get("type").and_then(Value::as_str).unwrap_or("function");
+                            let tool_index = places.entry(index).or_default().place(call);
+                            // Only a call's first delta has to say its type.
+                            let kind = call.get("type").and_then(Value::as_str).unwrap_or(
+                                if call.get("custom").is_some_and(Value::is_object) { "custom" } else { "function" },
+                            );
                             let payload = if kind == "custom" {
                                 call.get("custom").unwrap_or(&Value::Null)
                             } else {
@@ -212,16 +227,68 @@ impl ProviderAdapter for OpenAiCompatibleAdapter {
                             };
                         }
                     }
-                    if let Some(reason) = choice.get("finish_reason").and_then(Value::as_str) {
+                    if let Some(reason) = choice
+                        .get("finish_reason")
+                        .and_then(Value::as_str)
+                        .filter(|reason| !reason.is_empty())
+                    {
+                        finished = true;
                         yield ProviderEvent::Finish { index, reason: normalize_finish(reason).into() };
                     }
                 }
+            }
+            if !finished && let Some(error) = source.cut_short() {
+                Err(error)?;
             }
         });
         Ok(ProviderStream {
             events,
             upstream_request_id,
         })
+    }
+}
+
+/// Which of a choice's tool calls each delta belongs to. `OpenAI` numbers them
+/// with `index`; servers that leave it out would otherwise have every call
+/// gathered into one.
+#[derive(Default)]
+struct CallPlaces {
+    /// Index and ID of each call so far.
+    calls: Vec<(u32, String)>,
+    last: u32,
+}
+
+impl CallPlaces {
+    fn place(&mut self, call: &Value) -> u32 {
+        let id = call.get("id").and_then(Value::as_str).unwrap_or_default();
+        let sent = call
+            .get("index")
+            .and_then(Value::as_u64)
+            .and_then(|index| u32::try_from(index).ok());
+        let index = sent.unwrap_or_else(|| {
+            let known = self.calls.iter().find(|(_, known)| known == id);
+            let named = ["/function/name", "/custom/name"].iter().any(|name| {
+                call.pointer(name)
+                    .and_then(Value::as_str)
+                    .is_some_and(|name| !name.is_empty())
+            });
+            match known {
+                Some((index, _)) if !id.is_empty() => *index,
+                // Neither a new ID nor a name: more of the call before it.
+                _ if id.is_empty() && !named => self.last,
+                _ => self
+                    .calls
+                    .iter()
+                    .map(|(index, _)| index + 1)
+                    .max()
+                    .unwrap_or(0),
+            }
+        });
+        if !self.calls.iter().any(|(known, _)| *known == index) {
+            self.calls.push((index, id.to_owned()));
+        }
+        self.last = index;
+        index
     }
 }
 
@@ -384,18 +451,44 @@ fn parse_usage(value: &Value) -> Usage {
         .get("prompt_tokens")
         .and_then(Value::as_u64)
         .unwrap_or(0);
-    let completion = value
+    let mut completion = value
         .get("completion_tokens")
         .and_then(Value::as_u64)
         .unwrap_or(0);
+    // `OpenAI` counts reasoning within the completion. xAI counts it beside
+    // it, as its total shows; the completion is what is billed, so it goes in.
+    let reasoning = value
+        .pointer("/completion_tokens_details/reasoning_tokens")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let beside = prompt.saturating_add(completion).saturating_add(reasoning);
+    if value.get("total_tokens").and_then(Value::as_u64) == Some(beside) {
+        completion = completion.saturating_add(reasoning);
+    }
+    // DeepSeek and Moonshot name the tokens read from the cache at the top.
+    let mut prompt_tokens_details = value.get("prompt_tokens_details").cloned();
+    if let Some(cached) = ["prompt_cache_hit_tokens", "cached_tokens"]
+        .iter()
+        .find_map(|field| value.get(field).and_then(Value::as_u64))
+        .filter(|cached| *cached > 0)
+        && value
+            .pointer("/prompt_tokens_details/cached_tokens")
+            .is_none_or(Value::is_null)
+    {
+        let details = prompt_tokens_details.get_or_insert(Value::Null);
+        if !details.is_object() {
+            *details = serde_json::json!({});
+        }
+        details["cached_tokens"] = cached.into();
+    }
     Usage {
         prompt_tokens: prompt,
         completion_tokens: completion,
         total_tokens: value
             .get("total_tokens")
             .and_then(Value::as_u64)
-            .unwrap_or(prompt + completion),
-        prompt_tokens_details: value.get("prompt_tokens_details").cloned(),
+            .unwrap_or_else(|| prompt.saturating_add(completion)),
+        prompt_tokens_details,
         completion_tokens_details: value.get("completion_tokens_details").cloned(),
     }
 }

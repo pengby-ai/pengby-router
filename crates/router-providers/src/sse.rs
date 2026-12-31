@@ -1,4 +1,11 @@
-use std::{pin::Pin, time::Duration};
+use std::{
+    pin::Pin,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
 
 use async_stream::try_stream;
 use futures::{Stream, StreamExt};
@@ -13,14 +20,41 @@ const MAX_SSE_FRAME_BYTES: usize = 1024 * 1024;
 /// none of them unless a proxy in front of it does.
 const UPSTREAM_REQUEST_ID_HEADERS: [&str; 3] = ["x-request-id", "request-id", "x-amzn-requestid"];
 
-pub type JsonSseStream = Pin<Box<dyn Stream<Item = Result<Value, RouterError>> + Send + 'static>>;
+/// A provider's SSE stream as the JSON events it carries.
+pub struct JsonSseStream {
+    events: Pin<Box<dyn Stream<Item = Result<Value, RouterError>> + Send + 'static>>,
+    closed_unannounced: Arc<AtomicBool>,
+}
+
+impl JsonSseStream {
+    pub async fn next(&mut self) -> Option<Result<Value, RouterError>> {
+        self.events.next().await
+    }
+
+    /// The error of an answer cut short, for an adapter that has read every
+    /// event without meeting the answer's own end: a proxy or a restarting
+    /// server closes a connection cleanly too, and half an answer must not
+    /// pass for a whole one. `None` when the stream said `[DONE]` or its
+    /// caller cancelled it.
+    pub fn cut_short(&self) -> Option<RouterError> {
+        self.closed_unannounced.load(Ordering::Relaxed).then(|| {
+            RouterError::upstream(
+                http::StatusCode::BAD_GATEWAY,
+                "upstream stream ended before the answer was complete",
+            )
+            .with_upstream_failure(UpstreamFailure::Other)
+        })
+    }
+}
 
 pub fn json_sse_stream(
     response: reqwest::Response,
     cancel: CancellationToken,
     idle_timeout: Duration,
 ) -> JsonSseStream {
-    Box::pin(try_stream! {
+    let closed_unannounced = Arc::new(AtomicBool::new(false));
+    let closed = Arc::clone(&closed_unannounced);
+    let events = Box::pin(try_stream! {
         let mut chunks = response.bytes_stream();
         let mut buffer = Vec::with_capacity(8 * 1024);
         loop {
@@ -48,22 +82,9 @@ pub fn json_sse_stream(
             while let Some((index, delimiter)) = find_boundary(&buffer) {
                 let frame = buffer.drain(..index).collect::<Vec<_>>();
                 buffer.drain(..delimiter);
-                let mut data = String::new();
-                for line in String::from_utf8_lossy(&frame).lines() {
-                    let line = line.trim_end_matches('\r');
-                    if line.starts_with(':') {
-                        continue;
-                    }
-                    if let Some(value) = line.strip_prefix("data:") {
-                        if !data.is_empty() {
-                            data.push('\n');
-                        }
-                        data.push_str(value.trim_start());
-                    }
-                }
-                if data.is_empty() {
+                let Some(data) = frame_data(&frame) else {
                     continue;
-                }
+                };
                 if data == "[DONE]" {
                     return;
                 }
@@ -76,13 +97,40 @@ pub fn json_sse_stream(
                 yield value;
             }
         }
-        if !buffer.iter().all(u8::is_ascii_whitespace) {
-            Err(RouterError::upstream(
-                http::StatusCode::BAD_GATEWAY,
-                "upstream ended with an incomplete SSE frame",
-            ))?;
+        // The last frame may end with the connection instead of a blank line.
+        if let Some(data) = frame_data(&buffer) {
+            if data == "[DONE]" {
+                return;
+            }
+            let value = serde_json::from_str(&data).map_err(|_| {
+                RouterError::upstream(
+                    http::StatusCode::BAD_GATEWAY,
+                    "upstream ended with an incomplete SSE frame",
+                )
+            })?;
+            yield value;
         }
-    })
+        closed.store(true, Ordering::Relaxed);
+    });
+    JsonSseStream {
+        events,
+        closed_unannounced,
+    }
+}
+
+/// The `data` of one SSE frame, its lines joined; `None` for a frame without
+/// any, such as a comment sent to keep the connection open.
+fn frame_data(frame: &[u8]) -> Option<String> {
+    let mut data = String::new();
+    for line in String::from_utf8_lossy(frame).lines() {
+        if let Some(value) = line.trim_end_matches('\r').strip_prefix("data:") {
+            if !data.is_empty() {
+                data.push('\n');
+            }
+            data.push_str(value.trim_start());
+        }
+    }
+    (!data.is_empty()).then_some(data)
 }
 
 pub async fn checked_response(
@@ -104,10 +152,11 @@ pub async fn checked_response(
 pub async fn error_body(response: &mut reqwest::Response, max_error_body_bytes: usize) -> Vec<u8> {
     let mut bytes = Vec::new();
     while let Some(chunk) = response.chunk().await.ok().flatten() {
-        if bytes.len().saturating_add(chunk.len()) > max_error_body_bytes {
+        let room = max_error_body_bytes - bytes.len();
+        bytes.extend_from_slice(&chunk[..chunk.len().min(room)]);
+        if chunk.len() >= room {
             break;
         }
-        bytes.extend_from_slice(&chunk);
     }
     bytes
 }
@@ -134,12 +183,9 @@ pub fn upstream_failure(
     let upstream_code = serde_json::from_slice::<Value>(bytes)
         .ok()
         .and_then(|value| {
-            value
-                .pointer("/error/type")
-                .or_else(|| value.pointer("/error/code"))
-                .or_else(|| value.get("type"))
-                .or_else(|| value.get("code"))
-                .and_then(Value::as_str)
+            ["/error/type", "/error/code", "/type", "/code"]
+                .iter()
+                .find_map(|field| value.pointer(field).and_then(Value::as_str))
                 .map(sanitize_code)
         })
         .filter(|value| !value.is_empty());
@@ -212,6 +258,12 @@ fn out_of_credit(status: http::StatusCode, body: &str) -> bool {
 /// string code. A refusal keeps its status, so a rate limit reads and backs
 /// off as one and a request the provider will never take is not tried again.
 pub fn stream_error(event: &Value) -> RouterError {
+    stream_error_as(event, None)
+}
+
+/// [`stream_error`] for a provider that names its errors instead of numbering
+/// them: `known` is the HTTP status it documents for this one, and its name.
+pub fn stream_error_as(event: &Value, known: Option<(u16, &str)>) -> RouterError {
     let error = event.get("error").unwrap_or(event);
     let detail = router_core::detail::from_error_value(event);
     let numeric = error
@@ -221,11 +273,12 @@ pub fn stream_error(event: &Value) -> RouterError {
                 .or_else(|| code.as_str().and_then(|code| code.parse().ok()))
         })
         .and_then(|code| u16::try_from(code).ok())
+        .or(known.map(|(status, _)| status))
         .and_then(|code| http::StatusCode::from_u16(code).ok())
         .filter(|status| status.is_client_error() || status.is_server_error());
-    let named = error
-        .get("code")
-        .and_then(Value::as_str)
+    let named = known
+        .map(|(_, name)| name)
+        .or_else(|| error.get("code").and_then(Value::as_str))
         .filter(|code| code.parse::<u16>().is_err())
         .map(sanitize_code)
         .filter(|code| !code.is_empty());
@@ -402,28 +455,6 @@ fn request_refusal(status: http::StatusCode, lower: &str) -> Option<String> {
         });
     }
     None
-}
-
-/// A refusal inside a stream of a request the provider will never take as
-/// it stands (see [`request_refusal`]), read from the event's `error` only:
-/// `None` for any other failure, which keeps the stream's own words.
-#[must_use]
-pub fn stream_request_refusal(failure: &Value) -> Option<RouterError> {
-    // OpenAI's `error` event carries its code at the top; a failed response
-    // its `error`. The rest of a response (its instructions, its output) is
-    // never read.
-    let error = failure.get("error").or_else(|| {
-        (failure.get("type").and_then(Value::as_str) == Some("error")).then_some(failure)
-    })?;
-    let message = request_refusal(
-        http::StatusCode::BAD_REQUEST,
-        &error.to_string().to_ascii_lowercase(),
-    )?;
-    Some(
-        RouterError::upstream(http::StatusCode::BAD_REQUEST, message)
-            .with_upstream_failure(UpstreamFailure::Other)
-            .with_upstream_detail(router_core::detail::from_error_value(failure)),
-    )
 }
 
 /// A provider's words for a prompt longer than the model's window, as the
@@ -672,7 +703,7 @@ mod tests {
 
     #[test]
     fn a_request_refused_inside_a_stream_reads_as_one_refused_with_a_status() {
-        use super::{CONTENT_FLAGGED, stream_error, stream_request_refusal};
+        use super::{CONTENT_FLAGGED, stream_error};
         // DeepInfra serving deepseek/deepseek-chat behind OpenRouter, after the
         // stream began: a client must compact, and learn the 32K window.
         let long = serde_json::json!({"id":"gen-1","object":"chat.completion.chunk","model":"deepseek/deepseek-chat","provider":"DeepInfra","choices":[],"error":{"code":400,"message":"Upstream error from DeepInfra: The sum of prompt length (66478.0), query length (0) should not exceed max_num_tokens (32768)","metadata":{"error_type":"invalid_request"}}});
@@ -713,20 +744,6 @@ mod tests {
         assert_eq!(error.status, http::StatusCode::BAD_REQUEST);
         assert!(!error.retryable);
         assert!(error.body.message.contains("maximum context length"));
-        // OpenAI Responses: a failed response's error, never its instructions.
-        let failed = serde_json::json!({"id":"resp_1","status":"failed","error":{"code":"context_length_exceeded","message":"Your input exceeds the context window of this model."}});
-        let error = stream_request_refusal(&failed).expect("refused");
-        assert_eq!(error.status, http::StatusCode::BAD_REQUEST);
-        let busy = serde_json::json!({"id":"resp_2","status":"failed","instructions":"Say when the maximum context length is reached; never post content_filter words.","error":{"code":"server_error","message":"The server had an error"}});
-        assert!(stream_request_refusal(&busy).is_none());
-        let event = serde_json::json!({"type":"error","code":"invalid_prompt","message":"Invalid prompt: your prompt was flagged as potentially violating our usage policy."});
-        assert_eq!(
-            stream_request_refusal(&event)
-                .expect("flagged")
-                .body
-                .message,
-            CONTENT_FLAGGED
-        );
         // OpenRouter's moderation refuses with 403; a key's 403 keeps its words.
         let input_flagged = r#"{"error":{"code":403,"message":"Your chosen model requires moderation and your input was flagged"}}"#;
         assert_eq!(
@@ -872,6 +889,32 @@ mod tests {
             stream_error(&bare).body.message,
             "upstream stream reported upstream_stream_error"
         );
+    }
+
+    #[test]
+    fn a_null_error_type_leaves_the_code_to_name_the_error() {
+        let body = br#"{"error":{"type":null,"code":"model_not_found","message":"no"}}"#;
+        let error = super::upstream_failure(http::StatusCode::NOT_FOUND, &HeaderMap::new(), body);
+        assert_eq!(
+            error.body.message,
+            "upstream returned HTTP 404 (model_not_found)"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_long_error_body_is_read_up_to_the_limit() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let _ = socket.read(&mut [0; 2048]).await.unwrap();
+            let body = "x".repeat(6_000);
+            let answer = format!("HTTP/1.1 400 Bad Request\r\ncontent-length: 6000\r\n\r\n{body}");
+            socket.write_all(answer.as_bytes()).await.unwrap();
+        });
+        let mut response = reqwest::get(format!("http://{address}")).await.unwrap();
+        assert_eq!(super::error_body(&mut response, 4_096).await.len(), 4_096);
     }
 
     #[test]

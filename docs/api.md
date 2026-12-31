@@ -119,7 +119,9 @@ Google's spend cap) gets the code `provider_out_of_credit`. With the caller's ow
 or use another key; with the router's own key it is a `503` that says the router's account has to be topped up
 and to choose a model from another provider meanwhile. An alias moves on to its next target, and the circuit
 stays closed, so every caller keeps reading why. Errors a provider sends inside its stream keep their status:
-OpenRouter's `{"error":{"code":429}}` is a `429` with the rate-limit words, a `400` is not tried again. Any other
+OpenRouter's `{"error":{"code":429}}` is a `429` with the rate-limit words, a `400` is not tried again. The errors
+Anthropic and Bedrock name instead of numbering get the status their provider documents for that name. An answer
+whose connection closes before its end is a `502`, never a finished answer. Any other
 message names at most the provider's machine-readable error type, such as
 `upstream returned HTTP 400 (invalid_request_error)`. When a provider refuses a model as unknown (a 404 or a
 `model_not_found` type) and its catalog has been read, the message goes on to name up to three models it

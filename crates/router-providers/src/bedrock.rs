@@ -1,6 +1,6 @@
 //! AWS `ConverseStream` with Bedrock bearer API keys. Never consult process AWS credentials.
 use crate::{
-    sse::{request_error, upstream_request_id},
+    sse::{request_error, stream_error_as, upstream_request_id},
     transport::ProviderTransport,
 };
 use async_stream::try_stream;
@@ -85,7 +85,8 @@ impl ProviderAdapter for BedrockAdapter {
             let mut buffer = Vec::new();
             let mut stopped = false;
             let mut usage_seen = false;
-            let mut tools = BTreeMap::new();
+            // Each call's place, and whether any of its input has come.
+            let mut tools = BTreeMap::<u32, (u32, bool)>::new();
             loop {
                 let next = tokio::select! {
                     () = cancel.cancelled() => return,
@@ -106,7 +107,7 @@ impl ProviderAdapter for BedrockAdapter {
                         match kind.as_str() {
                             "contentBlockStart" => if let Some(tool) = event.pointer("/start/toolUse") {
                                 let tool_index = u32::try_from(tools.len()).map_err(|_| invalid_stream("Too many Bedrock tool calls"))?;
-                                tools.insert(index, tool_index);
+                                tools.insert(index, (tool_index, false));
                                 yield ProviderEvent::ToolCallDelta { choice_index: 0, tool_index, id: tool["toolUseId"].as_str().map(str::to_owned), kind: "function".into(), name: tool["name"].as_str().map(str::to_owned), arguments: None };
                             },
                             "contentBlockDelta" => {
@@ -117,13 +118,15 @@ impl ProviderAdapter for BedrockAdapter {
                                     yield ProviderEvent::ReasoningDelta { index: 0, text: text.into() };
                                 }
                                 if let Some(arguments) = event.pointer("/delta/toolUse/input").and_then(Value::as_str) {
-                                    let tool_index = *tools.get(&index).ok_or_else(|| invalid_stream("Tool delta has no start"))?;
+                                    let (tool_index, written) = tools.get_mut(&index).ok_or_else(|| invalid_stream("Tool delta has no start"))?;
+                                    *written |= !arguments.trim().is_empty();
+                                    let tool_index = *tool_index;
                                     yield ProviderEvent::ToolCallDelta { choice_index: 0, tool_index, id: None, kind: "function".into(), name: None, arguments: Some(arguments.into()) };
                                 }
                             },
                             "messageStop" => {
                                 stopped = true;
-                                let reason = match event["stopReason"].as_str() { Some("tool_use") => "tool_calls", Some("max_tokens") => "length", Some("guardrail_intervened" | "content_filtered") => "content_filter", _ => "stop" };
+                                let reason = match event["stopReason"].as_str() { Some("tool_use") => "tool_calls", Some("max_tokens" | "model_context_window_exceeded") => "length", Some("guardrail_intervened" | "content_filtered") => "content_filter", _ => "stop" };
                                 yield ProviderEvent::Finish { index: 0, reason: reason.into() };
                             },
                             "metadata" => if let Some(usage) = event.get("usage") {
@@ -137,8 +140,13 @@ impl ProviderAdapter for BedrockAdapter {
                                 yield ProviderEvent::Usage(Usage { prompt_tokens: prompt, completion_tokens: output, total_tokens: prompt.saturating_add(output),
                                     prompt_tokens_details: Some(json!({"cached_tokens": cached, "cache_creation_input_tokens": written})), completion_tokens_details: None });
                             },
-                            "messageStart" | "contentBlockStop" => {},
-                            _ if kind.ends_with("Exception") => Err(invalid_stream("Bedrock stream returned an upstream exception"))?,
+                            // A tool without parameters may stream no input at all; clients
+                            // parse the arguments they gathered as JSON.
+                            "contentBlockStop" => if let Some(&(tool_index, false)) = tools.get(&index) {
+                                yield ProviderEvent::ToolCallDelta { choice_index: 0, tool_index, id: None, kind: "function".into(), name: None, arguments: Some("{}".into()) };
+                            },
+                            "messageStart" => {},
+                            _ if kind.ends_with("Exception") => Err(stream_exception(&kind, &event))?,
                             _ => {},
                         }
                     }
@@ -155,6 +163,21 @@ impl ProviderAdapter for BedrockAdapter {
 
 fn invalid_stream(message: &str) -> RouterError {
     RouterError::upstream(http::StatusCode::BAD_GATEWAY, message)
+        .with_upstream_failure(UpstreamFailure::Other)
+}
+
+/// An exception AWS sent inside a stream, by the HTTP status it documents for
+/// that name: a throttled request backs off, a refused one is not tried again.
+fn stream_exception(name: &str, payload: &Value) -> RouterError {
+    let status = match name {
+        "throttlingException" => 429,
+        "validationException" => 400,
+        "serviceUnavailableException" => 503,
+        "internalServerException" => 500,
+        "modelTimeoutException" => 408,
+        _ => 502,
+    };
+    stream_error_as(&json!({"error": payload}), Some((status, name)))
 }
 
 /// AWS event stream: prelude + typed headers + JSON payload + CRC. Reject corruption and oversized frames.
@@ -179,7 +202,7 @@ fn take_frame(buffer: &mut Vec<u8>) -> Result<Option<(String, Value)>, RouterErr
     }
     let mut headers = &buffer[12..12 + headers_len];
     let mut kind = None;
-    let mut exception = false;
+    let mut event = true;
     while !headers.is_empty() {
         let name_len = usize::from(headers[0]);
         if headers.len() < name_len + 4 {
@@ -195,25 +218,24 @@ fn take_frame(buffer: &mut Vec<u8>) -> Result<Option<(String, Value)>, RouterErr
             return Err(invalid_stream("Truncated Bedrock event header"));
         }
         let value = &headers[name_len + 4..name_len + 4 + value_len];
-        if name == b":event-type" {
+        // An exception is named in a header of its own, an error by its code.
+        if matches!(name, b":event-type" | b":exception-type" | b":error-code") {
             kind = Some(
                 String::from_utf8(value.to_vec())
                     .map_err(|_| invalid_stream("Invalid Bedrock event type"))?,
             );
         }
         if name == b":message-type" && value != b"event" {
-            exception = true;
+            event = false;
         }
         headers = &headers[name_len + 4 + value_len..];
     }
-    if exception {
-        return Err(invalid_stream(
-            "Bedrock stream returned an upstream exception",
-        ));
-    }
     let kind = kind.ok_or_else(|| invalid_stream("Missing Bedrock event type"))?;
-    let payload = serde_json::from_slice(&buffer[12 + headers_len..len - 4])
-        .map_err(|_| invalid_stream("Invalid Bedrock event JSON"))?;
+    let payload = serde_json::from_slice(&buffer[12 + headers_len..len - 4]);
+    if !event {
+        return Err(stream_exception(&kind, &payload.unwrap_or_default()));
+    }
+    let payload = payload.map_err(|_| invalid_stream("Invalid Bedrock event JSON"))?;
     buffer.drain(..len);
     Ok(Some((kind, payload)))
 }
@@ -362,19 +384,20 @@ fn converse_request(request: &ChatCompletionRequest) -> Result<Value, RouterErro
 mod tests {
     use super::*;
     fn frame(kind: &str, value: Value) -> Vec<u8> {
+        framed(
+            &[(":message-type", "event"), (":event-type", kind)],
+            &value.to_string(),
+        )
+    }
+    fn framed(names: &[(&str, &str)], payload: &str) -> Vec<u8> {
         let mut headers = Vec::new();
-        for (name, value) in [
-            (":message-type", "event"),
-            (":event-type", kind),
-            (":content-type", "application/json"),
-        ] {
+        for (name, value) in names.iter().chain(&[(":content-type", "application/json")]) {
             headers.push(u8::try_from(name.len()).unwrap());
             headers.extend(name.as_bytes());
             headers.push(7);
             headers.extend(u16::try_from(value.len()).unwrap().to_be_bytes());
             headers.extend(value.as_bytes());
         }
-        let payload = value.to_string();
         let mut result = Vec::new();
         result.extend(
             u32::try_from(16 + headers.len() + payload.len())
@@ -516,5 +539,154 @@ mod tests {
                 .iter()
                 .any(|e| matches!(e, ProviderEvent::Finish {reason,..} if reason=="tool_calls"))
         );
+    }
+    /// What the adapter makes of `frames`, up to and with its first error.
+    async fn answered(frames: Vec<Vec<u8>>) -> (Vec<ProviderEvent>, Option<RouterError>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut input = Vec::new();
+            // The request is one small JSON object, and nothing follows it.
+            while !input.ends_with(b"}") {
+                let mut bytes = [0; 4096];
+                let count = socket.read(&mut bytes).await.unwrap();
+                assert!(count > 0);
+                input.extend_from_slice(&bytes[..count]);
+            }
+            let body = frames.concat();
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            socket.write_all(head.as_bytes()).await.unwrap();
+            socket.write_all(&body).await.unwrap();
+        });
+        let config: ProviderConfig = serde_json::from_value(json!({"kind":"amazon-bedrock","base_url":format!("http://{address}"),"allow_insecure_http":true})).unwrap();
+        let request = serde_json::from_value(
+            json!({"model":"amazon-bedrock/test","messages":[{"role":"user","content":"hello"}]}),
+        )
+        .unwrap();
+        let mut stream = BedrockAdapter::new(&config)
+            .unwrap()
+            .stream(
+                "test",
+                request,
+                config.effective_capabilities(),
+                Some(&SecretString::from("key")),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        let mut events = Vec::new();
+        let mut failed = None;
+        while let Some(event) = stream.next().await {
+            match event {
+                Ok(event) => events.push(event),
+                Err(error) => {
+                    failed = Some(error);
+                    break;
+                }
+            }
+        }
+        server.await.unwrap();
+        (events, failed)
+    }
+    #[tokio::test]
+    async fn an_exception_inside_a_stream_keeps_its_status_and_words() {
+        for (name, status, retryable) in [
+            ("throttlingException", 429, true),
+            ("validationException", 400, false),
+            ("serviceUnavailableException", 503, true),
+            ("internalServerException", 500, true),
+            ("modelTimeoutException", 408, true),
+            ("modelStreamErrorException", 502, true),
+        ] {
+            let exception = framed(
+                &[(":message-type", "exception"), (":exception-type", name)],
+                r#"{"message":"Too many tokens, please wait"}"#,
+            );
+            let (_, error) = answered(vec![
+                frame("messageStart", json!({"role":"assistant"})),
+                exception,
+            ])
+            .await;
+            let error = error.unwrap();
+            assert_eq!(error.status.as_u16(), status, "{name}");
+            assert_eq!(error.retryable, retryable, "{name}");
+            assert!(error.upstream_failure.is_some(), "{name}");
+            assert!(
+                format!("{error:?}").contains("please wait"),
+                "{name}: {error:?}"
+            );
+        }
+        // An error, unlike an exception, has a code for a name and no body.
+        let error = framed(
+            &[
+                (":message-type", "error"),
+                (":error-code", "InternalFailure"),
+            ],
+            "",
+        );
+        let (_, error) = answered(vec![error]).await;
+        let error = error.unwrap();
+        assert_eq!(error.status.as_u16(), 502);
+        assert!(error.body.message.contains("InternalFailure"), "{error:?}");
+    }
+    #[tokio::test]
+    async fn a_call_without_input_ends_with_an_empty_object() {
+        let start = |index: u32, id: &str| {
+            frame(
+                "contentBlockStart",
+                json!({"contentBlockIndex":index,"start":{"toolUse":{"toolUseId":id,"name":"clock"}}}),
+            )
+        };
+        let stop = |index: u32| frame("contentBlockStop", json!({"contentBlockIndex":index}));
+        let (events, error) = answered(vec![
+            start(1, "a"),
+            stop(1),
+            start(2, "b"),
+            frame(
+                "contentBlockDelta",
+                json!({"contentBlockIndex":2,"delta":{"toolUse":{"input":"{\"zone\":\"UTC\"}"}}}),
+            ),
+            stop(2),
+            frame("messageStop", json!({"stopReason":"tool_use"})),
+            frame(
+                "metadata",
+                json!({"usage":{"inputTokens":1,"outputTokens":1}}),
+            ),
+        ])
+        .await;
+        assert!(error.is_none(), "{error:?}");
+        let mut arguments = [String::new(), String::new()];
+        for event in &events {
+            if let ProviderEvent::ToolCallDelta {
+                tool_index,
+                arguments: Some(more),
+                ..
+            } = event
+            {
+                arguments[*tool_index as usize].push_str(more);
+            }
+        }
+        assert_eq!(arguments, ["{}", r#"{"zone":"UTC"}"#]);
+    }
+    #[tokio::test]
+    async fn an_answer_that_fills_the_context_window_reads_as_cut_off() {
+        let (events, error) = answered(vec![
+            frame(
+                "messageStop",
+                json!({"stopReason":"model_context_window_exceeded"}),
+            ),
+            frame(
+                "metadata",
+                json!({"usage":{"inputTokens":1,"outputTokens":1}}),
+            ),
+        ])
+        .await;
+        assert!(error.is_none(), "{error:?}");
+        assert!(matches!(&events[0], ProviderEvent::Finish {reason,..} if reason == "length"));
     }
 }

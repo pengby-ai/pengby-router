@@ -1,0 +1,570 @@
+//! Adapters against a provider on a local socket: the events each makes of an
+//! answer.
+
+use std::collections::BTreeMap;
+
+use futures::StreamExt;
+use router_core::{PROVIDER_OUT_OF_CREDIT, ProviderEvent, RouterError};
+use secrecy::SecretString;
+use serde_json::{Value, json};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio_util::sync::CancellationToken;
+
+struct Exchange {
+    events: Vec<ProviderEvent>,
+    error: Option<RouterError>,
+}
+
+impl Exchange {
+    fn text(&self) -> String {
+        self.events
+            .iter()
+            .filter_map(|event| match event {
+                ProviderEvent::TextDelta { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn reasoning(&self) -> String {
+        self.events
+            .iter()
+            .filter_map(|event| match event {
+                ProviderEvent::ReasoningDelta { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn finish(&self) -> Vec<&str> {
+        self.events
+            .iter()
+            .filter_map(|event| match event {
+                ProviderEvent::Finish { reason, .. } => Some(reason.as_str()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The last usage reported, as clients read it.
+    fn usage(&self) -> Option<Value> {
+        self.events.iter().rev().find_map(|event| match event {
+            ProviderEvent::Usage(usage) => Some(serde_json::to_value(usage).unwrap()),
+            _ => None,
+        })
+    }
+
+    /// Each call as a client that gathers deltas by index ends up with it:
+    /// index, ID, kind, name and arguments.
+    fn calls(&self) -> Vec<(u32, String, String, String, String)> {
+        let mut calls = BTreeMap::<u32, (String, String, String, String)>::new();
+        for event in &self.events {
+            if let ProviderEvent::ToolCallDelta {
+                tool_index,
+                id,
+                kind,
+                name,
+                arguments,
+                ..
+            } = event
+            {
+                let call = calls.entry(*tool_index).or_default();
+                if let Some(id) = id {
+                    call.0.clone_from(id);
+                }
+                call.1.clone_from(kind);
+                if let Some(name) = name {
+                    call.2.clone_from(name);
+                }
+                call.3.push_str(arguments.as_deref().unwrap_or_default());
+            }
+        }
+        calls
+            .into_iter()
+            .map(|(index, (id, kind, name, arguments))| (index, id, kind, name, arguments))
+            .collect()
+    }
+}
+
+fn call(
+    index: u32,
+    id: &str,
+    name: &str,
+    arguments: &str,
+) -> (u32, String, String, String, String) {
+    (
+        index,
+        id.into(),
+        "function".into(),
+        name.into(),
+        arguments.into(),
+    )
+}
+
+/// Sends `request` to a `kind` provider that answers with `body`.
+async fn exchange(kind: &str, model: &str, mut request: Value, body: &str) -> Exchange {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let body = body.to_owned();
+    let server = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut input = Vec::new();
+        let head = loop {
+            let mut bytes = [0; 8192];
+            let count = socket.read(&mut bytes).await.unwrap();
+            assert!(count > 0);
+            input.extend_from_slice(&bytes[..count]);
+            if let Some(end) = input.windows(4).position(|window| window == b"\r\n\r\n") {
+                break end + 4;
+            }
+        };
+        let text = String::from_utf8(input[..head].to_vec()).unwrap();
+        let length: usize = text
+            .lines()
+            .find_map(|line| {
+                line.to_ascii_lowercase()
+                    .strip_prefix("content-length: ")?
+                    .parse()
+                    .ok()
+            })
+            .unwrap();
+        while input.len() < head + length {
+            let mut bytes = [0; 8192];
+            let count = socket.read(&mut bytes).await.unwrap();
+            assert!(count > 0);
+            input.extend_from_slice(&bytes[..count]);
+        }
+        let response = format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        socket.write_all(response.as_bytes()).await.unwrap();
+    });
+    request["model"] = json!(format!("p/{model}"));
+    let config: router_core::AppConfig = serde_json::from_value(json!({"providers": {"p": {
+        "kind": kind, "base_url": format!("http://{address}/v1"), "allow_insecure_http": true
+    }}}))
+    .unwrap();
+    let capabilities = config.providers["p"].effective_capabilities();
+    let adapters = crate::build_adapters(&config).unwrap();
+    let opened = adapters["p"]
+        .open_stream(
+            model,
+            serde_json::from_value(request).unwrap(),
+            capabilities,
+            Some(&SecretString::from("key")),
+            CancellationToken::new(),
+        )
+        .await;
+    let mut stream = match opened {
+        Ok(stream) => stream.events,
+        Err(error) => {
+            // Refused before anything was sent.
+            server.abort();
+            return Exchange {
+                events: Vec::new(),
+                error: Some(error),
+            };
+        }
+    };
+    let mut events = Vec::new();
+    let mut error = None;
+    while let Some(event) = stream.next().await {
+        match event {
+            Ok(event) => events.push(event),
+            Err(failure) => error = Some(failure),
+        }
+    }
+    server.await.unwrap();
+    Exchange { events, error }
+}
+
+/// `events` as an SSE body.
+fn sse(events: &[Value]) -> String {
+    use std::fmt::Write as _;
+    events.iter().fold(String::new(), |mut body, event| {
+        write!(body, "data: {event}\n\n").unwrap();
+        body
+    })
+}
+
+fn hello() -> Value {
+    json!({"messages": [{"role": "user", "content": "hi"}]})
+}
+
+/// A request with one tool and `messages` after the first.
+fn with_tool(messages: Value) -> Value {
+    let mut request = hello();
+    let all = request["messages"].as_array_mut().unwrap();
+    all.extend(messages.as_array().unwrap().iter().cloned());
+    request["tools"] = json!([{"type": "function", "function": {
+        "name": "list", "parameters": {"type": "object", "properties": {}}
+    }}]);
+    request
+}
+
+/// The end of a complete answer in each provider's own words.
+fn ending(kind: &str) -> String {
+    match kind {
+        "anthropic" => sse(&[
+            json!({"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": {"output_tokens": 1}}),
+            json!({"type": "message_stop"}),
+        ]),
+        "gemini" => sse(&[json!({"candidates": [{"finishReason": "STOP"}]})]),
+        _ => sse(&[json!({"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]})]),
+    }
+}
+
+fn half_an_answer(kind: &str) -> String {
+    match kind {
+        "anthropic" => sse(&[
+            json!({"type": "message_start", "message": {"usage": {"input_tokens": 3}}}),
+            json!({"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "half an"}}),
+        ]),
+        "gemini" => sse(&[json!({"candidates": [{"content": {"parts": [{"text": "half an"}]}}]})]),
+        _ => sse(&[json!({"choices": [{"index": 0, "delta": {"content": "half an"}}]})]),
+    }
+}
+
+#[tokio::test]
+async fn an_answer_cut_short_is_an_error_and_not_a_finished_one() {
+    for (kind, model) in [
+        ("openai-compatible", "m"),
+        ("anthropic", "claude-opus-5"),
+        ("gemini", "gemini-3.8-flash"),
+    ] {
+        let cut = exchange(kind, model, hello(), &half_an_answer(kind)).await;
+        assert_eq!(cut.text(), "half an", "{kind}");
+        let error = cut.error.expect(kind);
+        assert_eq!(error.status, http::StatusCode::BAD_GATEWAY);
+        assert_eq!(
+            error.body.message,
+            "upstream stream ended before the answer was complete"
+        );
+        let whole = half_an_answer(kind) + &ending(kind);
+        assert!(exchange(kind, model, hello(), &whole).await.error.is_none());
+    }
+    // Some servers end with `[DONE]` alone.
+    let done = half_an_answer("openai-compatible") + "data: [DONE]\n\n";
+    let done = exchange("openai-compatible", "m", hello(), &done).await;
+    assert!(done.error.is_none());
+}
+
+#[tokio::test]
+async fn a_last_frame_may_end_with_the_connection() {
+    let answer = half_an_answer("openai-compatible");
+    let finish = ending("openai-compatible");
+    for last in [
+        "data: [DONE]".to_owned(),
+        "data: [DONE]\n".to_owned(),
+        finish.trim_end().to_owned(),
+        format!("{finish}: bye"),
+    ] {
+        let ended = exchange("openai-compatible", "m", hello(), &(answer.clone() + &last)).await;
+        assert!(ended.error.is_none(), "{last}: {:?}", ended.error);
+        assert_eq!(ended.text(), "half an");
+    }
+    let broken = answer + "data: {\"choices\":[{\"del";
+    let broken = exchange("openai-compatible", "m", hello(), &broken).await;
+    assert_eq!(
+        broken.error.unwrap().body.message,
+        "upstream ended with an incomplete SSE frame"
+    );
+}
+
+#[tokio::test]
+async fn a_failure_inside_a_stream_keeps_its_status_whoever_sends_it() {
+    let claude = |kind: &str| json!({"type": "error", "error": {"type": kind, "message": "no"}});
+    let failed = |code: &str| json!({"type": "response.failed", "response": {"instructions": "maximum context length insufficient_quota", "error": {"code": code, "message": "no"}}});
+    let cases = [
+        ("anthropic", claude("overloaded_error"), 529, true),
+        ("anthropic", claude("rate_limit_error"), 429, true),
+        ("anthropic", claude("api_error"), 500, true),
+        ("anthropic", claude("invalid_request_error"), 400, false),
+        ("anthropic", claude("new_kind"), 502, true),
+        (
+            "gemini",
+            json!({"error": {"code": 503, "status": "UNAVAILABLE", "message": "no"}}),
+            503,
+            true,
+        ),
+        (
+            "gemini",
+            json!({"error": {"code": 429, "status": "RESOURCE_EXHAUSTED", "message": "no"}}),
+            429,
+            true,
+        ),
+        ("openai", failed("rate_limit_exceeded"), 429, true),
+        ("openai", failed("server_error"), 502, true),
+        (
+            "openai",
+            json!({"type": "error", "code": "rate_limit_exceeded", "message": "no"}),
+            429,
+            true,
+        ),
+    ];
+    for (kind, event, status, retryable) in cases {
+        let model = match kind {
+            "anthropic" => "claude-opus-5",
+            "gemini" => "gemini-3.8-flash",
+            _ => "gpt-6-sol",
+        };
+        let error = exchange(kind, model, hello(), &sse(std::slice::from_ref(&event)))
+            .await
+            .error
+            .unwrap();
+        assert_eq!(
+            (error.status.as_u16(), error.retryable),
+            (status, retryable),
+            "{event}: {}",
+            error.body.message
+        );
+        assert_eq!(error.upstream_detail(), Some("no"), "{event}");
+    }
+    for (kind, model, event) in [
+        ("openai", "gpt-6-sol", failed("insufficient_quota")),
+        ("anthropic", "claude-opus-5", claude("billing_error")),
+    ] {
+        let broke = exchange(kind, model, hello(), &sse(&[event])).await;
+        assert_eq!(broke.error.unwrap().body.code, PROVIDER_OUT_OF_CREDIT);
+    }
+}
+
+fn chat(delta: Value) -> Value {
+    json!({"choices": [{"index": 0, "delta": delta}]})
+}
+
+async fn compatible(events: &[Value]) -> Exchange {
+    let body = sse(events) + &ending("openai-compatible") + "data: [DONE]\n\n";
+    exchange("openai-compatible", "m", hello(), &body).await
+}
+
+#[tokio::test]
+async fn parallel_calls_without_indexes_stay_apart() {
+    // Whole calls in one chunk, whole calls in a chunk each, and a call in
+    // pieces, from servers that leave the index out.
+    let whole = |id: &str, name: &str| json!({"id": id, "type": "function", "function": {"name": name, "arguments": "{\"a\":1}"}});
+    let expected = [
+        call(0, "c1", "read", "{\"a\":1}"),
+        call(1, "c2", "list", "{\"a\":1}"),
+    ];
+    let together = [chat(
+        json!({"tool_calls": [whole("c1", "read"), whole("c2", "list")]}),
+    )];
+    assert_eq!(compatible(&together).await.calls(), expected);
+    let apart = [
+        chat(json!({"tool_calls": [whole("c1", "read")]})),
+        chat(json!({"tool_calls": [whole("c2", "list")]})),
+    ];
+    assert_eq!(compatible(&apart).await.calls(), expected);
+    let piece = |id: &str, text: &str| {
+        chat(json!({"tool_calls": [{"id": id, "function": {"arguments": text}}]}))
+    };
+    let begin = |id: &str, name: &str| {
+        chat(json!({"tool_calls": [{"id": id, "function": {"name": name, "arguments": ""}}]}))
+    };
+    let pieces = [
+        begin("c1", "read"),
+        piece("", "{\"a\":"),
+        piece("", "1}"),
+        begin("c2", "list"),
+        piece("c2", "{\"a\":"),
+        piece("c1", ""),
+        piece("c2", "1}"),
+    ];
+    assert_eq!(compatible(&pieces).await.calls(), expected);
+    // Indexes that are sent are kept.
+    let indexed = [
+        chat(
+            json!({"tool_calls": [{"index": 1, "id": "c2", "function": {"name": "list", "arguments": "{\"a\""}}]}),
+        ),
+        chat(
+            json!({"tool_calls": [{"index": 0, "id": "c1", "function": {"name": "read", "arguments": "{\"a\":1}"}}]}),
+        ),
+        chat(json!({"tool_calls": [{"index": 1, "function": {"arguments": ":1}"}}]})),
+    ];
+    assert_eq!(compatible(&indexed).await.calls(), expected);
+}
+
+#[tokio::test]
+async fn a_custom_call_keeps_input_that_comes_without_its_type() {
+    let answer = compatible(&[
+        chat(json!({"tool_calls": [{"index": 0, "id": "c1", "type": "custom", "custom": {"name": "patch", "input": "*** Begin"}}]})),
+        chat(json!({"tool_calls": [{"index": 0, "custom": {"input": " Patch"}}]})),
+    ])
+    .await;
+    assert_eq!(
+        answer.calls(),
+        [(
+            0,
+            "c1".into(),
+            "custom".into(),
+            "patch".into(),
+            "*** Begin Patch".into()
+        )]
+    );
+}
+
+#[tokio::test]
+async fn reasoning_beside_an_empty_twin_field_and_refusals_are_heard() {
+    let answer = compatible(&[
+        chat(json!({"reasoning": null, "reasoning_content": "let me "})),
+        chat(json!({"reasoning": "", "reasoning_content": "think"})),
+        chat(json!({"content": null, "refusal": "I can't help with that."})),
+    ])
+    .await;
+    assert_eq!(answer.reasoning(), "let me think");
+    assert_eq!(answer.text(), "I can't help with that.");
+}
+
+#[tokio::test]
+async fn a_blank_finish_reason_does_not_replace_the_real_one() {
+    let body = sse(&[
+        json!({"choices": [{"index": 0, "delta": {"content": "ok"}, "finish_reason": ""}]}),
+        json!({"choices": [{"index": 0, "delta": {}, "finish_reason": "length"}]}),
+        json!({"choices": [{"index": 0, "delta": {}, "finish_reason": ""}], "usage": {"prompt_tokens": 9, "completion_tokens": 2}}),
+    ]) + "data: [DONE]\n\n";
+    let answer = exchange("openai-compatible", "m", hello(), &body).await;
+    assert_eq!(answer.finish(), ["length"]);
+}
+
+#[tokio::test]
+async fn usage_counts_reasoning_and_cached_tokens_wherever_they_are_written() {
+    let reported = |usage: Value| async move {
+        compatible(&[json!({"choices": [], "usage": usage})])
+            .await
+            .usage()
+    };
+    // xAI leaves reasoning out of the completion count, as its total shows.
+    let apart = reported(json!({"prompt_tokens": 32, "completion_tokens": 9, "total_tokens": 135, "completion_tokens_details": {"reasoning_tokens": 94}})).await.unwrap();
+    assert_eq!(
+        (&apart["completion_tokens"], &apart["total_tokens"]),
+        (&json!(103), &json!(135))
+    );
+    let within = reported(json!({"prompt_tokens": 32, "completion_tokens": 103, "total_tokens": 135, "completion_tokens_details": {"reasoning_tokens": 94}})).await.unwrap();
+    assert_eq!(within["completion_tokens"], 103);
+    // DeepSeek and Moonshot name cached tokens in fields of their own.
+    for (field, details) in [
+        ("prompt_cache_hit_tokens", Value::Null),
+        ("cached_tokens", json!({"audio_tokens": 0})),
+    ] {
+        let mut usage =
+            json!({"prompt_tokens": 100, "completion_tokens": 5, "prompt_tokens_details": details});
+        usage[field] = json!(60);
+        let usage = reported(usage).await.unwrap();
+        assert_eq!(
+            usage["prompt_tokens_details"]["cached_tokens"], 60,
+            "{field}"
+        );
+    }
+    let standard = reported(json!({"prompt_tokens": 100, "completion_tokens": 5, "cached_tokens": 1, "prompt_tokens_details": {"cached_tokens": 60}})).await.unwrap();
+    assert_eq!(standard["prompt_tokens_details"]["cached_tokens"], 60);
+    // Moonshot reports on the last choice.
+    let body = sse(&[
+        chat(json!({"content": "ok"})),
+        json!({"choices": [{"index": 0, "delta": {}, "finish_reason": "stop", "usage": {"prompt_tokens": 7, "completion_tokens": 2}}]}),
+    ]) + "data: [DONE]\n\n";
+    let answer = exchange("openai-compatible", "m", hello(), &body).await;
+    assert_eq!(answer.usage().unwrap()["prompt_tokens"], 7);
+}
+
+fn completed(response: Value) -> String {
+    sse(&[
+        json!({"type": "response.output_text.delta", "delta": "ok"}),
+        json!({"type": "response.completed", "response": response}),
+    ])
+}
+
+fn responses_usage() -> Value {
+    json!({"usage": {"input_tokens": 4, "output_tokens": 2, "total_tokens": 6}})
+}
+
+#[tokio::test]
+async fn a_response_without_usage_does_not_report_none_used() {
+    let silent = completed(json!({"usage": null}));
+    let answer = exchange("openai", "gpt-6-sol", hello(), &silent).await;
+    assert_eq!((answer.usage(), answer.finish()), (None, vec!["stop"]));
+    let counted = completed(responses_usage());
+    let answer = exchange("openai", "gpt-6-sol", hello(), &counted).await;
+    assert_eq!(answer.usage().unwrap()["total_tokens"], 6);
+}
+
+/// Claude's answer made of `blocks`, each its start, its deltas and its stop.
+fn claude_answer(blocks: &[(Value, Vec<Value>)], stop_reason: &str) -> String {
+    let mut events = vec![
+        json!({"type": "message_start", "message": {"usage": {"input_tokens": 3, "output_tokens": 1}}}),
+    ];
+    for (index, (start, deltas)) in blocks.iter().enumerate() {
+        events.push(json!({"type": "content_block_start", "index": index, "content_block": start}));
+        for delta in deltas {
+            events.push(json!({"type": "content_block_delta", "index": index, "delta": delta}));
+        }
+        events.push(json!({"type": "content_block_stop", "index": index}));
+    }
+    events.push(json!({"type": "message_delta", "delta": {"stop_reason": stop_reason}, "usage": {"output_tokens": 40, "output_tokens_details": {"thinking_tokens": 25}}}));
+    events.push(json!({"type": "message_stop"}));
+    sse(&events)
+}
+
+#[tokio::test]
+async fn claudes_calls_are_numbered_from_zero_and_always_carry_json() {
+    let partial = |text: &str| json!({"type": "input_json_delta", "partial_json": text});
+    let tool = |id: &str, name: &str, input: Value| json!({"type": "tool_use", "id": id, "name": name, "input": input});
+    let body = claude_answer(
+        &[
+            (
+                json!({"type": "thinking", "thinking": ""}),
+                vec![json!({"type": "thinking_delta", "thinking": "Both."})],
+            ),
+            (
+                json!({"type": "text", "text": ""}),
+                vec![json!({"type": "text_delta", "text": "Looking."})],
+            ),
+            (
+                tool("t1", "read", json!({})),
+                vec![partial(""), partial("{\"path\":"), partial("\"a\"}")],
+            ),
+            // A tool without parameters: nothing, or an empty piece.
+            (tool("t2", "list", json!({})), vec![]),
+            (tool("t3", "list", json!({})), vec![partial("")]),
+            // Input given whole at the start.
+            (tool("t4", "read", json!({"path": "b"})), vec![]),
+            // A tool Anthropic runs is no call of the client's.
+            (
+                json!({"type": "server_tool_use", "id": "s1", "name": "web_search", "input": {}}),
+                vec![partial("{\"query\":\"x\"}")],
+            ),
+        ],
+        "tool_use",
+    );
+    let answer = exchange("anthropic", "claude-opus-5", with_tool(json!([])), &body).await;
+    assert_eq!(
+        answer.calls(),
+        [
+            call(0, "t1", "read", "{\"path\":\"a\"}"),
+            call(1, "t2", "list", "{}"),
+            call(2, "t3", "list", "{}"),
+            call(3, "t4", "read", "{\"path\":\"b\"}"),
+        ]
+    );
+    let usage = answer.usage().unwrap();
+    assert_eq!(usage["completion_tokens"], 40);
+    assert_eq!(usage["completion_tokens_details"]["reasoning_tokens"], 25);
+}
+
+#[tokio::test]
+async fn a_full_context_window_ends_an_answer_as_its_length() {
+    let body = claude_answer(&[], "model_context_window_exceeded");
+    let answer = exchange("anthropic", "claude-opus-5", hello(), &body).await;
+    assert_eq!(answer.finish(), ["length"]);
+}
+
+#[tokio::test]
+async fn a_prompt_gemini_blocks_ends_as_filtered() {
+    let body = sse(&[
+        json!({"promptFeedback": {"blockReason": "PROHIBITED_CONTENT"}, "usageMetadata": {"promptTokenCount": 5}}),
+    ]);
+    let answer = exchange("gemini", "gemini-3.8-flash", hello(), &body).await;
+    assert!(answer.error.is_none(), "{:?}", answer.error);
+    assert_eq!(answer.finish(), ["content_filter"]);
+}

@@ -6,6 +6,8 @@ mod models;
 mod openai_compatible;
 mod openai_responses;
 mod sse;
+#[cfg(test)]
+mod stream_tests;
 mod tool_ids;
 mod transport;
 

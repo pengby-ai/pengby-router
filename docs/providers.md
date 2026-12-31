@@ -167,6 +167,12 @@ as hosted tools are not exposed. System and developer messages stay in `input` w
 in top-level `instructions`, which GPT-6.2 reads after `input` and does not cache. GPT-6 and later take
 `temperature` and `top_p` only with reasoning off (`none`), so otherwise they are left out for them.
 
+### Other OpenAI-compatible providers
+
+xAI counts reasoning tokens beside the completion instead of within it. When a provider's own total shows that,
+they are added to `completion_tokens`. The cached tokens DeepSeek and Moonshot report under names of their own
+are reported as `prompt_tokens_details.cached_tokens`.
+
 ### Anthropic
 
 The adapter distinguishes manual extended-thinking models from adaptive ones. Claude Haiku and Sonnet 4.5
@@ -228,7 +234,7 @@ can move to Gemini. `seed` is sent as the 32-bit integer Gemini takes: a larger 
 Gemini usage counts candidate and thought tokens as completion tokens, with reasoning as a subset and cached
 input kept separately. Tool schemas are sent as `parametersJsonSchema`, so nullable fields and constraints
 survive, and streamed calls keep distinct IDs, ordered arguments and thought signatures across chunks and
-tool-result continuations.
+tool-result continuations. A prompt Google blocks ends with the finish reason `content_filter`.
 
 ## Adding a provider
 
