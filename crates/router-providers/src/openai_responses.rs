@@ -200,19 +200,27 @@ fn responses_request(model: &str, request: &ChatCompletionRequest) -> Result<Val
                 .iter()
                 .flat_map(|m| &m.tool_calls)
                 .any(|call| call.id == call_id && call.kind == "custom");
-            let output = match &message.content {
-                Some(MessageContent::Text(text)) => text.clone(),
-                _ => {
-                    return Err(RouterError::invalid(
-                        "Responses tool results require text",
-                        "messages.content",
-                    ));
-                }
+            let text = match &message.content {
+                Some(MessageContent::Text(text)) => Some(text.clone()),
+                Some(MessageContent::Parts(parts)) => parts
+                    .iter()
+                    .map(|part| {
+                        part.text
+                            .as_deref()
+                            .filter(|_| part.kind == "text" && part.extra.is_empty())
+                    })
+                    .collect::<Option<Vec<_>>>()
+                    .map(|texts| texts.join("\n")),
+                None => None,
             };
+            let output = text.ok_or_else(|| {
+                RouterError::invalid("Responses tool results require text", "messages.content")
+            })?;
             input.push(json!({"type":if custom {"custom_tool_call_output"} else {"function_call_output"}, "call_id":call_id,"output":output}));
             continue;
         }
         if let Some(content) = &message.content {
+            let assistant = message.role == "assistant";
             let content = match content {
                 MessageContent::Text(text) => json!(text),
                 MessageContent::Parts(parts) => {
@@ -225,7 +233,9 @@ fn responses_request(model: &str, request: &ChatCompletionRequest) -> Result<Val
                             ));
                         }
                         blocks.push(match part.kind.as_str() {
-                            "text" => json!({"type":"input_text","text":part.text.as_deref().unwrap_or_default()}),
+                            // What the model wrote goes back as its output.
+                            "text" => json!({"type":if assistant {"output_text"} else {"input_text"},"text":part.text.as_deref().unwrap_or_default()}),
+                            "refusal" if assistant => json!({"type":"refusal","refusal":part.refusal.as_deref().unwrap_or_default()}),
                             "image_url" => {
                                 let image = part.image_url.as_ref().ok_or_else(|| RouterError::invalid("missing image URL", "messages.content"))?;
                                 let mut block = json!({"type":"input_image","image_url":image.url});
@@ -275,6 +285,14 @@ fn responses_request(model: &str, request: &ChatCompletionRequest) -> Result<Val
         } else if let Some(custom) = &tool.custom {
             let mut tool = custom.clone();
             tool["type"] = json!("custom");
+            // Chat Completions nests a grammar's fields; Responses does not.
+            if let Some(Value::Object(grammar)) =
+                tool.pointer_mut("/format/grammar").map(Value::take)
+                && let Some(format) = tool["format"].as_object_mut()
+            {
+                format.remove("grammar");
+                format.extend(grammar);
+            }
             tools.push(tool);
         }
     }
@@ -286,6 +304,8 @@ fn responses_request(model: &str, request: &ChatCompletionRequest) -> Result<Val
             choice.clone()
         } else if let Some(name) = choice.pointer("/function/name") {
             json!({"type":"function","name":name})
+        } else if let Some(name) = choice.pointer("/custom/name") {
+            json!({"type":"custom","name":name})
         } else {
             return Err(RouterError::invalid(
                 "unsupported Responses tool_choice",

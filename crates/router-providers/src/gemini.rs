@@ -204,11 +204,7 @@ impl ProviderAdapter for GeminiAdapter {
             .and_then(|known| known.get(model).cloned());
         let body = gemini_request_with_levels(&request, levels.as_deref())?;
         let bearer = self.bearer_auth && !google_api_key(key.expose_secret());
-        let send = |base: &str| {
-            let url = format!(
-                "{}/models/{model}:streamGenerateContent?alt=sse",
-                base.trim_end_matches('/')
-            );
+        let send = |url: url::Url| {
             let request = self.transport.client().post(url);
             let request = if bearer {
                 request.bearer_auth(key.expose_secret())
@@ -224,9 +220,12 @@ impl ProviderAdapter for GeminiAdapter {
             .then(|| self.vertex_global.project(key.expose_secret(), model))
             .flatten()
             .and_then(|project| vertex_global_base(&self.base_url, &project));
-        let mut response = send(global.as_deref().unwrap_or(&self.base_url))
-            .await
-            .map_err(request_error)?;
+        let mut response = send(stream_url(
+            global.as_deref().unwrap_or(&self.base_url),
+            model,
+        )?)
+        .await
+        .map_err(request_error)?;
         if key_only_vertex && global.is_none() && response.status() == http::StatusCode::NOT_FOUND {
             let bytes = self.transport.error_body(&mut response).await;
             let Some((project, global)) = regional_miss(&bytes).and_then(|project| {
@@ -239,7 +238,9 @@ impl ProviderAdapter for GeminiAdapter {
                     &bytes,
                 ));
             };
-            response = send(&global).await.map_err(request_error)?;
+            response = send(stream_url(&global, model)?)
+                .await
+                .map_err(request_error)?;
             if response.status().is_success() {
                 self.vertex_global
                     .remember(key.expose_secret(), &project, model);
@@ -334,6 +335,21 @@ impl ProviderAdapter for GeminiAdapter {
     }
 }
 
+/// Where `model` streams from under `base`. The name is the caller's, so it
+/// stays one segment of the path: with a slash, `..` or `?` of its own it
+/// could send the router's key to another of Google's endpoints.
+fn stream_url(base: &str, model: &str) -> Result<url::Url, RouterError> {
+    let invalid = || RouterError::invalid("invalid Gemini endpoint", "provider");
+    let mut url = url::Url::parse(base).map_err(|_| invalid())?;
+    url.path_segments_mut()
+        .map_err(|()| invalid())?
+        .pop_if_empty()
+        .push("models")
+        .push(&format!("{model}:streamGenerateContent"));
+    url.set_query(Some("alt=sse"));
+    Ok(url)
+}
+
 /// Whether Google bills cache writes for `model` without counting them:
 /// from 2027-01-12, "cache writes on all Gemini 4 models cost 1.25x your
 /// service tier's base input rate" (its pricing page, 2026-12-21), while a
@@ -419,7 +435,7 @@ fn gemini_request_with_levels(
     let mut previous_was_tool = false;
     for message in &request.messages {
         if matches!(message.role.as_str(), "system" | "developer") {
-            system_parts.extend(gemini_parts(message)?);
+            system_parts.extend(gemini_parts(message)?.into_iter().filter(says_something));
             continue;
         }
         if message.role == "function" {
@@ -443,13 +459,7 @@ fn gemini_request_with_levels(
                         "messages.tool_calls",
                     )
                 })?;
-                let arguments: Value =
-                    serde_json::from_str(&function.arguments).map_err(|error| {
-                        RouterError::invalid(
-                            format!("tool arguments are not valid JSON: {error}"),
-                            "messages.tool_calls.function.arguments",
-                        )
-                    })?;
+                let arguments = crate::tool_arguments::parse(&function.arguments)?;
                 let mut part = json!({"functionCall": {"id": call.id, "name": function.name, "args": arguments}});
                 if let Some(signature) = reasoning_signature(message, index) {
                     part["thoughtSignature"] = Value::String(signature.into());
@@ -477,6 +487,10 @@ fn gemini_request_with_levels(
             parts = vec![json!({"functionResponse": {
                 "id": message.tool_call_id, "name": name, "response": {"output": output}
             }})];
+        }
+        parts.retain(says_something);
+        if parts.is_empty() {
+            continue;
         }
         if message.role == "tool" && previous_was_tool {
             if let Some(previous) = contents
@@ -633,6 +647,13 @@ fn within_output_limit(model: &str, budget: u64, limit: Option<u64>) -> u64 {
         },
         _ => budget,
     }
+}
+
+/// Google refuses a text part that is empty, such as the one clients send
+/// beside a tool call, and a message without parts. A signed part counts even
+/// when its text is empty.
+fn says_something(part: &Value) -> bool {
+    part.get("thoughtSignature").is_some() || part.get("text").is_none_or(|text| text != "")
 }
 
 fn gemini_parts(message: &Message) -> Result<Vec<Value>, RouterError> {

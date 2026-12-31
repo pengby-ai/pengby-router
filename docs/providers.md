@@ -165,9 +165,14 @@ Requests use `store: false`, and continuation state travels in opaque `reasoning
 send back. A Chat-only field the Responses API cannot take returns a named 400; Responses-only features such
 as hosted tools are not exposed. System and developer messages stay in `input` where the client put them, never
 in top-level `instructions`, which GPT-6.2 reads after `input` and does not cache. GPT-6 and later take
-`temperature` and `top_p` only with reasoning off (`none`), so otherwise they are left out for them.
+`temperature` and `top_p` only with reasoning off (`none`), so otherwise they are left out for them. An effort
+the model lacks becomes its nearest one, the stronger of two equally near.
 
 ### Other OpenAI-compatible providers
+
+Mistral, Groq, Z.ai, xAI and DeepSeek take `reasoning_effort` and know no `reasoning` object, so the object's
+effort is sent as theirs and `enabled` false as `none`; a `reasoning.max_tokens` returns a named 400. Other
+compatible endpoints get the object as the client sent it.
 
 xAI counts reasoning tokens beside the completion instead of within it. When a provider's own total shows that,
 they are added to `completion_tokens`. The cached tokens DeepSeek and Moonshot report under names of their own
@@ -180,19 +185,28 @@ and earlier use `thinking.type = "enabled"` with a token budget; Claude 4.6 and 
 thinking with native effort; Claude Opus 4.5 keeps manual thinking and can also carry native effort. Unknown
 future Claude models default to adaptive. Fable, and Opus and Sonnet from 5.5, cannot turn thinking off:
 `none` (or `reasoning.enabled` false) sends them the lowest effort, `low`; the others get `thinking.type`
-`disabled`.
+`disabled`. A level the model lacks becomes its nearest one: Opus 4.5 takes up to `high`, Claude 4.6 also `max`
+but not `xhigh`, later ones everything from `low` to `max`, and none of them `minimal`.
 
 For manual models, an effort maps to a budget: `minimal` and `low` 1,024, `medium` 4,096, `high` 8,192,
 `xhigh` 16,384 and `max` 32,768 tokens. An explicit `reasoning.max_tokens` wins. A budget below Anthropic's
 1,024-token minimum, or one that leaves no room under the request's output limit, is refused locally with a
 named 400. This follows Anthropic's
 [extended-thinking documentation](https://platform.claude.com/docs/en/build-with-claude/extended-thinking).
+Claude 4.7 and later take no budget, so `reasoning.max_tokens` is a named 400 for them.
+
+Anthropic requires an output limit. A request without one gets room for the thinking it asks for, 8,192 tokens
+from Claude 5 on, which thinks unasked, and 1,024 on earlier models that were not asked to think.
 
 Claude Fable and Mythos from 5.1, and Opus and Sonnet from 5.5, accept only `auto` and `none` tool choice;
 a forced tool choice returns a named 400 because those models do not support it. Haiku accepts it. These
 rules follow the family and version in the id, so a newer Claude takes the rules of the newest generation.
 When another model still answers 400 to a forced choice (as Claude does when thinking is on), the request
-is sent once more with `auto`.
+is sent once more with `auto`. `parallel_tool_calls` false is sent as `disable_parallel_tool_use`, and the
+results of parallel calls go back in one message, as Anthropic asks.
+
+Claude fills in only the keys a schema lists, so `response_format` `json_object`, which has none, returns a named
+400 that asks for `json_schema`.
 
 Claude Fable and Mythos from 5.1, and every Claude from 5.5, bind each thinking block to everything before it:
 a block replayed after an earlier message, tool result, system prompt or tool list changed is refused. These
@@ -208,7 +222,8 @@ the binding cannot be sent), the request is sent once more without any thinking 
 tool calls stay.
 
 Claude refuses a text block that is empty or only whitespace, so blank text parts are left out: a photo sent
-with an empty text part beside it reaches Claude as the photo alone. A data URL may carry parameters before
+with an empty text part beside it reaches Claude as the photo alone. A message with nothing else in it is left
+out too, as it is for Gemini and Bedrock, which refuse the same. A data URL may carry parameters before
 `;base64` (`data:image/jpeg;name=photo.jpg;base64,…`); the media type is what comes before the first one.
 
 ### Gemini

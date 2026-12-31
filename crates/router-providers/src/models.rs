@@ -694,7 +694,7 @@ fn openai_reads_images(id: &str) -> bool {
 /// their own narrower sets. A generation newer than these gets the newest
 /// set, and every `o` model the classic three. A catalog that lists the
 /// levels itself wins over this table.
-fn openai_reasoning_efforts(id: &str) -> Vec<&'static str> {
+pub(crate) fn openai_reasoning_efforts(id: &str) -> Vec<&'static str> {
     let family = openai_family(id);
     let segment = |name: &str| family.split(['-', '.']).any(|part| part == name);
     if names(&family, "deep-research") {

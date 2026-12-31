@@ -1,5 +1,5 @@
-//! Adapters against a provider on a local socket: the events each makes of an
-//! answer.
+//! Adapters against a provider on a local socket: what each sends for a
+//! request, and the events it makes of an answer.
 
 use std::collections::BTreeMap;
 
@@ -11,6 +11,10 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio_util::sync::CancellationToken;
 
 struct Exchange {
+    /// The request line's path.
+    path: String,
+    /// The request body; null when nothing was sent.
+    sent: Value,
     events: Vec<ProviderEvent>,
     error: Option<RouterError>,
 }
@@ -139,6 +143,8 @@ async fn exchange(kind: &str, model: &str, mut request: Value, body: &str) -> Ex
             body.len()
         );
         socket.write_all(response.as_bytes()).await.unwrap();
+        let path = text.split_whitespace().nth(1).unwrap().to_owned();
+        (path, serde_json::from_slice(&input[head..]).unwrap())
     });
     request["model"] = json!(format!("p/{model}"));
     let config: router_core::AppConfig = serde_json::from_value(json!({"providers": {"p": {
@@ -162,6 +168,8 @@ async fn exchange(kind: &str, model: &str, mut request: Value, body: &str) -> Ex
             // Refused before anything was sent.
             server.abort();
             return Exchange {
+                path: String::new(),
+                sent: Value::Null,
                 events: Vec::new(),
                 error: Some(error),
             };
@@ -175,8 +183,13 @@ async fn exchange(kind: &str, model: &str, mut request: Value, body: &str) -> Ex
             Err(failure) => error = Some(failure),
         }
     }
-    server.await.unwrap();
-    Exchange { events, error }
+    let (path, sent) = server.await.unwrap();
+    Exchange {
+        path,
+        sent,
+        events,
+        error,
+    }
 }
 
 /// `events` as an SSE body.
@@ -468,6 +481,57 @@ async fn usage_counts_reasoning_and_cached_tokens_wherever_they_are_written() {
     assert_eq!(answer.usage().unwrap()["prompt_tokens"], 7);
 }
 
+#[tokio::test]
+async fn a_reasoning_object_reaches_providers_that_take_only_an_effort() {
+    for (kind, model, reasoning, effort) in [
+        (
+            "mistral",
+            "mistral-medium-3",
+            json!({"effort": "high"}),
+            "high",
+        ),
+        (
+            "mistral",
+            "mistral-medium-3",
+            json!({"enabled": false}),
+            "none",
+        ),
+        (
+            "groq",
+            "openai/gpt-oss-120b",
+            json!({"effort": "minimal"}),
+            "low",
+        ),
+        (
+            "zai",
+            "glm-5.4",
+            json!({"effort": "high", "exclude": true}),
+            "high",
+        ),
+        ("xai", "grok-5", json!({"effort": "low"}), "low"),
+        ("deepseek", "deepseek-v4", json!({"effort": "high"}), "high"),
+    ] {
+        let mut request = hello();
+        request["reasoning"] = reasoning;
+        let answer = exchange(kind, model, request, &ending(kind)).await;
+        assert_eq!(answer.sent["reasoning_effort"], effort, "{kind}");
+        assert!(answer.sent.get("reasoning").is_none(), "{kind}");
+        let mut request = hello();
+        request["reasoning"] = json!({"max_tokens": 2048});
+        let refused = exchange(kind, model, request, "").await.error.unwrap();
+        assert_eq!(
+            refused.body.param.as_deref(),
+            Some("reasoning.max_tokens"),
+            "{kind}"
+        );
+    }
+    // OpenRouter and servers like it define the object.
+    let mut request = hello();
+    request["reasoning"] = json!({"effort": "high"});
+    let answer = exchange("openai-compatible", "m", request, &ending("")).await;
+    assert_eq!(answer.sent["reasoning"], json!({"effort": "high"}));
+}
+
 fn completed(response: Value) -> String {
     sse(&[
         json!({"type": "response.output_text.delta", "delta": "ok"}),
@@ -487,6 +551,80 @@ async fn a_response_without_usage_does_not_report_none_used() {
     let counted = completed(responses_usage());
     let answer = exchange("openai", "gpt-6-sol", hello(), &counted).await;
     assert_eq!(answer.usage().unwrap()["total_tokens"], 6);
+}
+
+#[tokio::test]
+async fn chat_history_and_custom_tools_take_the_shapes_responses_expects() {
+    let request = json!({
+        "messages": [
+            {"role": "user", "content": [{"type": "text", "text": "read"}]},
+            {"role": "assistant", "content": [{"type": "text", "text": "Reading."}, {"type": "refusal", "refusal": "Not that one."}],
+             "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "read", "arguments": "{}"}}]},
+            {"role": "tool", "tool_call_id": "c1", "content": [{"type": "text", "text": "one"}, {"type": "text", "text": "two"}]}
+        ],
+        "tools": [{"type": "custom", "custom": {"name": "patch", "description": "Edits files", "format": {
+            "type": "grammar", "grammar": {"syntax": "lark", "definition": "start: \"x\""}
+        }}}],
+        "tool_choice": {"type": "custom", "custom": {"name": "patch"}}
+    });
+    let sent = exchange(
+        "openai",
+        "gpt-6-sol",
+        request,
+        &completed(responses_usage()),
+    )
+    .await
+    .sent;
+    assert_eq!(sent["input"][0]["content"][0]["type"], "input_text");
+    assert_eq!(
+        sent["input"][1]["content"],
+        json!([{"type": "output_text", "text": "Reading."}, {"type": "refusal", "refusal": "Not that one."}])
+    );
+    assert_eq!(sent["input"][3]["output"], "one\ntwo");
+    assert_eq!(
+        sent["tools"][0],
+        json!({"type": "custom", "name": "patch", "description": "Edits files",
+            "format": {"type": "grammar", "syntax": "lark", "definition": "start: \"x\""}})
+    );
+    assert_eq!(
+        sent["tool_choice"],
+        json!({"type": "custom", "name": "patch"})
+    );
+}
+
+#[tokio::test]
+async fn an_effort_an_openai_model_lacks_becomes_its_nearest() {
+    for (model, asked, effort) in [
+        ("gpt-6.2-sol", "none", "low"),
+        ("gpt-6-sol", "none", "none"),
+        ("gpt-6-sol", "minimal", "low"),
+        ("gpt-5.6-luna", "max", "max"),
+        ("gpt-5.5-pro", "low", "medium"),
+    ] {
+        let mut request = hello();
+        request["reasoning_effort"] = json!(asked);
+        request["temperature"] = json!(0.2);
+        let answer = exchange("openai", model, request, &completed(responses_usage())).await;
+        assert_eq!(
+            answer.sent["reasoning"]["effort"], effort,
+            "{model} {asked}"
+        );
+        // GPT-6 takes a temperature only with reasoning off.
+        assert_eq!(
+            answer.sent.get("temperature").is_some(),
+            effort == "none" || model.starts_with("gpt-5"),
+            "{model} {asked}"
+        );
+    }
+    let mut request = hello();
+    request["reasoning_effort"] = json!("max");
+    let answer = exchange("openai", "gpt-5.5", request, &ending("openai")).await;
+    assert_eq!(answer.sent["reasoning_effort"], "xhigh");
+    // A slip of the pen is OpenAI's to refuse, not a request for the most.
+    let mut request = hello();
+    request["reasoning_effort"] = json!("hgih");
+    let answer = exchange("openai", "gpt-5.5", request, &ending("openai")).await;
+    assert_eq!(answer.sent["reasoning_effort"], "hgih");
 }
 
 /// Claude's answer made of `blocks`, each its start, its deltas and its stop.
@@ -559,6 +697,169 @@ async fn a_full_context_window_ends_an_answer_as_its_length() {
     assert_eq!(answer.finish(), ["length"]);
 }
 
+/// The body sent to Claude for `request`.
+async fn to_claude(model: &str, request: Value) -> Value {
+    let answer = exchange("anthropic", model, request, &claude_answer(&[], "end_turn")).await;
+    assert!(answer.error.is_none(), "{:?}", answer.error);
+    answer.sent
+}
+
+#[tokio::test]
+async fn parallel_results_go_back_to_claude_in_one_message() {
+    let sent = to_claude("claude-opus-5", with_tool(json!([
+        {"role": "assistant", "content": null, "tool_calls": [
+            {"id": "t1", "type": "function", "function": {"name": "list", "arguments": ""}},
+            {"id": "t2", "type": "function", "function": {"name": "list", "arguments": "{}"}}
+        ]},
+        {"role": "tool", "tool_call_id": "t1", "content": "one"},
+        {"role": "tool", "tool_call_id": "t2", "content": [{"type": "text", "text": "two", "cache_control": {"type": "ephemeral"}}]},
+        {"role": "user", "content": "go on"}
+    ])))
+    .await;
+    let messages = sent["messages"].as_array().unwrap();
+    assert_eq!(messages.len(), 4);
+    assert_eq!(messages[1]["content"][0]["input"], json!({}));
+    assert_eq!(
+        messages[2]["content"],
+        json!([
+            {"type": "tool_result", "tool_use_id": "t1", "content": "one"},
+            {"type": "tool_result", "tool_use_id": "t2", "content": "two", "cache_control": {"type": "ephemeral"}}
+        ])
+    );
+    assert_eq!(messages[3]["content"][0]["text"], "go on");
+}
+
+#[tokio::test]
+async fn one_call_at_a_time_is_asked_of_claude_in_its_own_terms() {
+    for (choice, expected) in [
+        (
+            Value::Null,
+            json!({"type": "auto", "disable_parallel_tool_use": true}),
+        ),
+        (
+            json!("required"),
+            json!({"type": "any", "disable_parallel_tool_use": true}),
+        ),
+        (json!("none"), json!({"type": "none"})),
+    ] {
+        let mut request = with_tool(json!([]));
+        request["parallel_tool_calls"] = json!(false);
+        if !choice.is_null() {
+            request["tool_choice"] = choice;
+        }
+        assert_eq!(
+            to_claude("claude-opus-5", request).await["tool_choice"],
+            expected
+        );
+    }
+    let mut request = with_tool(json!([]));
+    request["parallel_tool_calls"] = json!(true);
+    let sent = to_claude("claude-opus-5", request).await;
+    assert!(sent.get("tool_choice").is_none());
+}
+
+#[tokio::test]
+async fn messages_that_say_nothing_are_left_out() {
+    let request = json!({"messages": [
+        {"role": "system", "content": ""},
+        {"role": "system", "content": [{"type": "text", "text": " \n"}]},
+        {"role": "user", "content": "hi"},
+        {"role": "assistant", "content": ""},
+        {"role": "user", "content": ""},
+        {"role": "user", "content": "are you there?"}
+    ]});
+    let sent = to_claude("claude-opus-5", request.clone()).await;
+    assert!(sent.get("system").is_none(), "{sent}");
+    assert_eq!(sent["messages"].as_array().unwrap().len(), 2, "{sent}");
+
+    let answer = exchange("gemini", "gemini-3.8-flash", request, &ending("gemini")).await;
+    assert_eq!(
+        answer.sent["contents"].as_array().unwrap().len(),
+        2,
+        "{}",
+        answer.sent
+    );
+    assert_eq!(
+        answer.sent["systemInstruction"]["parts"],
+        json!([{"text": " \n"}])
+    );
+    // Vertex refuses an empty text part, such as the one clients send with calls.
+    let request = with_tool(json!([
+        {"role": "assistant", "content": "", "tool_calls": [{"id": "t1", "type": "function", "function": {"name": "list", "arguments": " "}}]},
+        {"role": "tool", "tool_call_id": "t1", "content": "none"}
+    ]));
+    let answer = exchange("gemini", "gemini-3.8-flash", request, &ending("gemini")).await;
+    let parts = answer.sent["contents"][1]["parts"].as_array().unwrap();
+    assert_eq!(parts.len(), 1, "{parts:?}");
+    assert_eq!(parts[0]["functionCall"]["args"], json!({}));
+    // An empty part that carries a signature says that much.
+    let signed = json!({"text": "", "thoughtSignature": "c2ln"});
+    let request = json!({"messages": [
+        {"role": "user", "content": "hi"},
+        {"role": "assistant", "content": "Hello.", "reasoning_details": [{"type": "reasoning.encrypted", "format": "google-gemini-v1", "part": signed}]},
+        {"role": "user", "content": "are you there?"}
+    ]});
+    let answer = exchange("gemini", "gemini-3.8-flash", request, &ending("gemini")).await;
+    assert_eq!(
+        answer.sent["contents"][1]["parts"],
+        json!([{"text": "Hello."}, signed])
+    );
+}
+
+#[tokio::test]
+async fn claude_gets_an_effort_it_takes_and_room_to_answer() {
+    for (model, asked, effort) in [
+        ("claude-opus-5", "minimal", "low"),
+        ("claude-opus-5", "xhigh", "xhigh"),
+        ("claude-opus-4-6", "xhigh", "max"),
+        ("claude-sonnet-4-6", "max", "max"),
+        ("claude-opus-4-5", "max", "high"),
+    ] {
+        let mut request = hello();
+        request["reasoning_effort"] = json!(asked);
+        request["max_tokens"] = json!(64_000);
+        let sent = to_claude(model, request).await;
+        assert_eq!(sent["output_config"]["effort"], effort, "{model} {asked}");
+    }
+    // Claude 5 thinks unasked, out of the same limit as its answer.
+    for (model, limit) in [
+        ("claude-opus-5-6", 8_192),
+        ("claude-sonnet-5", 8_192),
+        ("claude-haiku-5-5", 8_192),
+        ("claude-opus-4-8", 1_024),
+        ("claude-haiku-4-5", 1_024),
+    ] {
+        assert_eq!(
+            to_claude(model, hello()).await["max_tokens"],
+            limit,
+            "{model}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn what_claude_cannot_take_is_named_before_it_is_sent() {
+    let mut budget = hello();
+    budget["reasoning"] = json!({"max_tokens": 4096});
+    budget["max_tokens"] = json!(16_000);
+    for model in ["claude-opus-4-7", "claude-sonnet-5", "claude-opus-5-6"] {
+        let refused = exchange("anthropic", model, budget.clone(), "").await;
+        let error = refused.error.expect(model);
+        assert_eq!(error.body.param.as_deref(), Some("reasoning.max_tokens"));
+        assert!(error.upstream_failure.is_none(), "{model} was sent it");
+    }
+    let sent = to_claude("claude-opus-4-6", budget).await;
+    assert_eq!(sent["thinking"]["budget_tokens"], 4096);
+    // Claude fills only the keys a schema lists, so a schema for "any
+    // object" answers `{}`.
+    let mut any_object = hello();
+    any_object["response_format"] = json!({"type": "json_object"});
+    let refused = exchange("anthropic", "claude-opus-5", any_object, "").await;
+    let error = refused.error.unwrap();
+    assert_eq!(error.body.param.as_deref(), Some("response_format"));
+    assert!(error.upstream_failure.is_none());
+}
+
 #[tokio::test]
 async fn a_prompt_gemini_blocks_ends_as_filtered() {
     let body = sse(&[
@@ -567,4 +868,26 @@ async fn a_prompt_gemini_blocks_ends_as_filtered() {
     let answer = exchange("gemini", "gemini-3.8-flash", hello(), &body).await;
     assert!(answer.error.is_none(), "{:?}", answer.error);
     assert_eq!(answer.finish(), ["content_filter"]);
+}
+
+#[tokio::test]
+async fn a_model_name_cannot_lead_the_key_to_another_gemini_endpoint() {
+    let path = |model: &'static str| async move {
+        exchange("gemini", model, hello(), &ending("gemini"))
+            .await
+            .path
+    };
+    assert_eq!(
+        path("gemini-3.8-flash").await,
+        "/v1/models/gemini-3.8-flash:streamGenerateContent?alt=sse"
+    );
+    for model in ["../cachedContents?x=", "x/../../files#", "a?key=b"] {
+        let path = path(model).await;
+        assert!(
+            path.starts_with("/v1/models/") && path.ends_with(":streamGenerateContent?alt=sse"),
+            "{model}: {path}"
+        );
+        assert_eq!(path.matches('/').count(), 3, "{model}: {path}");
+        assert_eq!(path.matches('?').count(), 1, "{model}: {path}");
+    }
 }

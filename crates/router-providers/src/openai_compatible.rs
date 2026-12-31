@@ -96,7 +96,7 @@ impl ProviderAdapter for OpenAiCompatibleAdapter {
         })?;
         prepare_pdf_fallback(&mut request, capabilities).await?;
         if self.native_openai {
-            normalize_native_openai_request(&mut request)?;
+            normalize_native_openai_request(model, &mut request)?;
             if crate::openai_responses::required(model, &request) {
                 let endpoint = self
                     .endpoint
@@ -115,7 +115,7 @@ impl ProviderAdapter for OpenAiCompatibleAdapter {
                 .await;
             }
         }
-        prepare_for_kind(self.kind, model, &mut request);
+        prepare_for_kind(self.kind, model, &mut request)?;
         request.model = model.to_owned();
         request.stream = true;
         request.stream_options.get_or_insert_default().include_usage = true;
@@ -368,13 +368,28 @@ pub(crate) fn compatible_reasoning_efforts(
 /// answered. Z.ai continues a model's thinking from `reasoning_content`, so a
 /// replayed `reasoning` goes there. A requested `reasoning_effort` moves to
 /// the nearest level the model takes; GLM models before 5.2 ignore it and
-/// switch thinking with `thinking.type` instead.
-fn prepare_for_kind(kind: ProviderKind, model: &str, request: &mut ChatCompletionRequest) {
+/// switch thinking with `thinking.type` instead. These providers, xAI and
+/// `DeepSeek` know no `reasoning` object, so its effort is sent as theirs.
+fn prepare_for_kind(
+    kind: ProviderKind,
+    model: &str,
+    request: &mut ChatCompletionRequest,
+) -> Result<(), RouterError> {
+    if matches!(
+        kind,
+        ProviderKind::Mistral
+            | ProviderKind::Groq
+            | ProviderKind::Zai
+            | ProviderKind::Xai
+            | ProviderKind::Deepseek
+    ) {
+        reasoning_as_effort(request)?;
+    }
     if !matches!(
         kind,
         ProviderKind::Mistral | ProviderKind::Groq | ProviderKind::Zai
     ) {
-        return;
+        return Ok(());
     }
     for message in &mut request.messages {
         message.reasoning_details.clear();
@@ -416,9 +431,35 @@ fn prepare_for_kind(kind: ProviderKind, model: &str, request: &mut ChatCompletio
             .entry("thinking".into())
             .or_insert_with(|| serde_json::json!({"type": switch}));
     }
+    Ok(())
 }
 
-fn normalize_native_openai_request(request: &mut ChatCompletionRequest) -> Result<(), RouterError> {
+/// Moves what a `reasoning` object asks for to `reasoning_effort`, for a
+/// provider without the object. A token budget has no place there.
+fn reasoning_as_effort(request: &mut ChatCompletionRequest) -> Result<(), RouterError> {
+    let Some(reasoning) = request.reasoning.take() else {
+        return Ok(());
+    };
+    if reasoning.max_tokens.is_some() {
+        return Err(RouterError::invalid(
+            "this provider takes a reasoning effort, not reasoning.max_tokens",
+            "reasoning.max_tokens",
+        ));
+    }
+    if request.reasoning_effort.is_none() {
+        request.reasoning_effort = if reasoning.enabled == Some(false) {
+            Some("none".into())
+        } else {
+            reasoning.effort
+        };
+    }
+    Ok(())
+}
+
+fn normalize_native_openai_request(
+    model: &str,
+    request: &mut ChatCompletionRequest,
+) -> Result<(), RouterError> {
     if request.max_tokens.is_some() && request.max_completion_tokens.is_some() {
         return Err(RouterError::invalid(
             "max_tokens and max_completion_tokens cannot both be set",
@@ -428,20 +469,18 @@ fn normalize_native_openai_request(request: &mut ChatCompletionRequest) -> Resul
     if request.max_completion_tokens.is_none() {
         request.max_completion_tokens = request.max_tokens.take();
     }
-    if let Some(reasoning) = request.reasoning.take() {
-        if reasoning.max_tokens.is_some() {
-            return Err(RouterError::invalid(
-                "OpenAI Chat Completions cannot preserve reasoning.max_tokens",
-                "reasoning.max_tokens",
-            ));
-        }
-        if request.reasoning_effort.is_none() {
-            request.reasoning_effort = if reasoning.enabled == Some(false) {
-                Some("none".into())
-            } else {
-                reasoning.effort
-            };
-        }
+    reasoning_as_effort(request)?;
+    // A level the model lacks is a 400 upstream: it gets its nearest one. A
+    // word that is no level goes as it is, for OpenAI to refuse.
+    if let Some(effort) = request.reasoning_effort.as_mut().filter(|effort| {
+        matches!(
+            effort.as_str(),
+            "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max"
+        )
+    }) {
+        let levels = crate::models::openai_reasoning_efforts(model);
+        let nearest = crate::models::nearest_effort(effort, &levels).to_owned();
+        *effort = nearest;
     }
     Ok(())
 }
@@ -539,7 +578,8 @@ mod tests {
             ]})).unwrap()
         };
         let mut mistral = request("mistral-small-latest", "medium");
-        super::prepare_for_kind(ProviderKind::Mistral, "mistral-small-latest", &mut mistral);
+        super::prepare_for_kind(ProviderKind::Mistral, "mistral-small-latest", &mut mistral)
+            .unwrap();
         let sent = serde_json::to_value(&mistral).unwrap();
         assert_eq!(
             sent["messages"][1],
@@ -547,11 +587,11 @@ mod tests {
         );
         assert_eq!(sent["reasoning_effort"], "high");
         let mut large = request("mistral-large-4-0", "none");
-        super::prepare_for_kind(ProviderKind::Mistral, "mistral-large-4-0", &mut large);
+        super::prepare_for_kind(ProviderKind::Mistral, "mistral-large-4-0", &mut large).unwrap();
         assert_eq!(large.reasoning_effort.as_deref(), Some("low"));
         let mut groq = request("openai/gpt-oss-20b", "none");
         groq.messages[1].reasoning = None;
-        super::prepare_for_kind(ProviderKind::Groq, "openai/gpt-oss-20b", &mut groq);
+        super::prepare_for_kind(ProviderKind::Groq, "openai/gpt-oss-20b", &mut groq).unwrap();
         let sent = serde_json::to_value(&groq).unwrap();
         assert_eq!(
             sent["messages"][1],
@@ -561,7 +601,7 @@ mod tests {
         // Z.ai continues thinking from `reasoning_content`.
         let mut glm = request("glm-5.3", "none");
         glm.messages[1].reasoning_content = None;
-        super::prepare_for_kind(ProviderKind::Zai, "glm-5.3", &mut glm);
+        super::prepare_for_kind(ProviderKind::Zai, "glm-5.3", &mut glm).unwrap();
         let sent = serde_json::to_value(&glm).unwrap();
         assert_eq!(
             sent["messages"][1],
@@ -570,32 +610,33 @@ mod tests {
         // GLM-5.3 always thinks: `none` and `medium` move to its levels.
         assert_eq!(sent["reasoning_effort"], "low");
         let mut glm = request("glm-5.3-flash", "medium");
-        super::prepare_for_kind(ProviderKind::Zai, "glm-5.3-flash", &mut glm);
+        super::prepare_for_kind(ProviderKind::Zai, "glm-5.3-flash", &mut glm).unwrap();
         assert_eq!(glm.reasoning_effort.as_deref(), Some("high"));
         // GLM-5.4 too: `none` was switched to `thinking` disabled, which Z.ai
         // refuses for a model that always thinks.
         for (effort, level) in [("none", "low"), ("medium", "high"), ("max", "max")] {
             let mut glm = request("glm-5.4", effort);
-            super::prepare_for_kind(ProviderKind::Zai, "glm-5.4", &mut glm);
+            super::prepare_for_kind(ProviderKind::Zai, "glm-5.4", &mut glm).unwrap();
             let sent = serde_json::to_value(&glm).unwrap();
             assert_eq!(sent["reasoning_effort"], level, "{effort}");
             assert!(sent.get("thinking").is_none(), "{effort}");
         }
         let mut glm = request("glm-5.2", "none");
-        super::prepare_for_kind(ProviderKind::Zai, "glm-5.2", &mut glm);
+        super::prepare_for_kind(ProviderKind::Zai, "glm-5.2", &mut glm).unwrap();
         assert_eq!(glm.reasoning_effort.as_deref(), Some("none"));
         assert!(glm.extra.is_empty());
         // Earlier GLM models switch thinking instead of taking a level.
         for (effort, switch) in [("none", "disabled"), ("low", "enabled"), ("max", "enabled")] {
             let mut glm = request("glm-5.1", effort);
-            super::prepare_for_kind(ProviderKind::Zai, "glm-5.1", &mut glm);
+            super::prepare_for_kind(ProviderKind::Zai, "glm-5.1", &mut glm).unwrap();
             let sent = serde_json::to_value(&glm).unwrap();
             assert_eq!(sent["thinking"], json!({"type": switch}), "{effort}");
             assert!(sent.get("reasoning_effort").is_none());
         }
         // Other providers get what the client sent.
         let mut deepseek = request("deepseek-v4-flash", "max");
-        super::prepare_for_kind(ProviderKind::Deepseek, "deepseek-v4-flash", &mut deepseek);
+        super::prepare_for_kind(ProviderKind::Deepseek, "deepseek-v4-flash", &mut deepseek)
+            .unwrap();
         assert_eq!(
             deepseek.messages[1].reasoning_content.as_deref(),
             Some("thought")
@@ -617,7 +658,7 @@ mod tests {
             "max_tokens": 123
         }))
         .unwrap();
-        normalize_native_openai_request(&mut request).unwrap();
+        normalize_native_openai_request("gpt-5.5", &mut request).unwrap();
         assert_eq!(request.max_tokens, None);
         assert_eq!(request.max_completion_tokens, Some(123));
     }
@@ -631,7 +672,7 @@ mod tests {
             "max_completion_tokens": 456
         }))
         .unwrap();
-        let error = normalize_native_openai_request(&mut request).unwrap_err();
+        let error = normalize_native_openai_request("gpt-5.5", &mut request).unwrap_err();
         assert_eq!(error.body.param.as_deref(), Some("max_tokens"));
     }
 }

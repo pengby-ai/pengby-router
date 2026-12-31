@@ -275,17 +275,15 @@ fn converse_request(request: &ChatCompletionRequest) -> Result<Value, RouterErro
                 "messages",
             ));
         }
+        // Converse refuses blank text and a message without content.
+        let blank = |text: &str| text.trim().is_empty();
         let mut content = match &message.content {
             None => vec![],
-            Some(MessageContent::Text(text)) => {
-                if text.is_empty() {
-                    vec![]
-                } else {
-                    vec![json!({"text": text})]
-                }
-            }
+            Some(MessageContent::Text(text)) if blank(text) => vec![],
+            Some(MessageContent::Text(text)) => vec![json!({"text": text})],
             Some(MessageContent::Parts(parts)) => parts
                 .iter()
+                .filter(|part| part.kind != "text" || !part.text.as_deref().is_none_or(blank))
                 .map(|part| {
                     if part.kind == "text" {
                         Ok(json!({"text":part.text.as_deref().unwrap_or("")}))
@@ -321,10 +319,12 @@ fn converse_request(request: &ChatCompletionRequest) -> Result<Value, RouterErro
                 .function
                 .as_ref()
                 .ok_or_else(|| RouterError::invalid("Bedrock requires function tools", "tools"))?;
-            let input: Value = serde_json::from_str(&function.arguments)
-                .map_err(|_| RouterError::invalid("Tool arguments must be JSON", "messages"))?;
+            let input = crate::tool_arguments::parse(&function.arguments)?;
             content
                 .push(json!({"toolUse":{"toolUseId":crate::tool_ids::portable(&call.id),"name":function.name,"input":input}}));
+        }
+        if content.is_empty() {
+            continue;
         }
         if let Some(last) = messages.last_mut().filter(|m| m["role"] == role) {
             last["content"].as_array_mut().unwrap().extend(content);
@@ -688,5 +688,27 @@ mod tests {
         .await;
         assert!(error.is_none(), "{error:?}");
         assert!(matches!(&events[0], ProviderEvent::Finish {reason,..} if reason == "length"));
+    }
+    #[test]
+    fn messages_that_say_nothing_are_left_out() {
+        let request = serde_json::from_value(json!({"model":"amazon-bedrock/test","messages":[
+            {"role":"system","content":" "},
+            {"role":"user","content":"What time is it?"},
+            {"role":"assistant","content":""},
+            {"role":"user","content":[{"type":"text","text":"\n"},{"type":"text","text":"In UTC"}]},
+            {"role":"assistant","content":"","tool_calls":[{"id":"a","type":"function","function":{"name":"clock","arguments":""}}]},
+            {"role":"tool","tool_call_id":"a","content":""}
+        ]}))
+        .unwrap();
+        let body = converse_request(&request).unwrap();
+        assert!(body.get("system").is_none(), "{body}");
+        assert_eq!(
+            body["messages"],
+            json!([
+                {"role":"user","content":[{"text":"What time is it?"},{"text":"In UTC"}]},
+                {"role":"assistant","content":[{"toolUse":{"toolUseId":"a","name":"clock","input":{}}}]},
+                {"role":"user","content":[{"toolResult":{"toolUseId":"a","content":[]}}]}
+            ])
+        );
     }
 }

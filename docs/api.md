@@ -76,7 +76,8 @@ on), with the same values.
   document. A link that cannot be downloaded and a file that cannot be read are a `400` naming
   `messages.content.file.file_data`; neither counts against the target's circuit.
 - **Structured output:** `response_format` passes through to compatible endpoints and is translated to
-  Anthropic's and Gemini's native schema controls.
+  Anthropic's and Gemini's native schema controls. Claude needs a schema: `json_schema` works, `json_object` is
+  refused.
 - **Prompt caching:** an OpenRouter-style `cache_control` (`type`, optional `ttl`) on a message or content
   part is passed to Anthropic as its cache breakpoint.
 - **Streaming usage:** `stream_options.include_usage` adds the final usage chunk.

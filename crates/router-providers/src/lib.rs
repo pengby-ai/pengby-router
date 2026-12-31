@@ -8,6 +8,7 @@ mod openai_responses;
 mod sse;
 #[cfg(test)]
 mod stream_tests;
+mod tool_arguments;
 mod tool_ids;
 mod transport;
 

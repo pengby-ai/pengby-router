@@ -354,6 +354,7 @@ fn anthropic_request(model: &str, request: &ChatCompletionRequest) -> Result<Val
     // joins them; they are sent as that turn, with its thinking where Claude
     // wrote it (see [`AssistantTurn`]).
     let mut turn: Option<AssistantTurn> = None;
+    let mut after_result = false;
     for message in &request.messages {
         if matches!(message.role.as_str(), "system" | "developer") {
             let mut blocks = system_content_blocks(message)?;
@@ -366,13 +367,28 @@ fn anthropic_request(model: &str, request: &ChatCompletionRequest) -> Result<Val
                 .add(message)?;
             continue;
         }
-        if let Some(turn) = turn.take() {
-            messages.push(turn.finish());
+        if let Some(turn) = turn.take().and_then(AssistantTurn::finish) {
+            messages.push(turn);
+            after_result = false;
         }
-        messages.push(anthropic_message(message)?);
+        let result = message.role == "tool";
+        let content = anthropic_content(message)?;
+        // Anthropic asks for the results of parallel calls in one message;
+        // apart, they teach Claude to call one tool at a time.
+        if result
+            && after_result
+            && let Some(results) = messages
+                .last_mut()
+                .and_then(|last| last["content"].as_array_mut())
+        {
+            results.extend(content);
+        } else if !content.is_empty() {
+            messages.push(json!({"role": "user", "content": content}));
+            after_result = result;
+        }
     }
-    if let Some(turn) = turn {
-        messages.push(turn.finish());
+    if let Some(turn) = turn.and_then(AssistantTurn::finish) {
+        messages.push(turn);
     }
     let tools = request
         .tools
@@ -416,6 +432,16 @@ fn anthropic_request(model: &str, request: &ChatCompletionRequest) -> Result<Val
             ));
         }
     }
+    if request.parallel_tool_calls == Some(false) && !request.tools.is_empty() {
+        let choice = body
+            .as_object_mut()
+            .expect("request body is an object")
+            .entry("tool_choice")
+            .or_insert_with(|| json!({"type": "auto"}));
+        if choice["type"] != "none" {
+            choice["disable_parallel_tool_use"] = json!(true);
+        }
+    }
     apply_anthropic_reasoning(model, request, max_tokens, &mut body)?;
     if let Some(format) = &request.response_format {
         let output = body
@@ -433,8 +459,13 @@ fn anthropic_request(model: &str, request: &ChatCompletionRequest) -> Result<Val
                 })?;
                 output["format"] = json!({"type": "json_schema", "schema": schema});
             }
+            // Claude fills only the keys a schema lists: asked for any object,
+            // it could answer nothing but `{}`.
             Some("json_object") => {
-                output["format"] = json!({"type": "json_schema", "schema": {"type": "object"}});
+                return Err(RouterError::invalid(
+                    "Claude needs a schema for JSON output: use the json_schema response format",
+                    "response_format",
+                ));
             }
             Some("text") | None => {}
             Some(other) => {
@@ -643,6 +674,23 @@ fn manual_effort_budget(effort: &str) -> Result<u64, RouterError> {
     }
 }
 
+/// The effort levels a Claude model takes: Opus 4.5 up to `high`, 4.6 also
+/// `max`, and 4.7 and later all of them. None takes `minimal`.
+fn claude_efforts(model: &str) -> &'static [&'static str] {
+    match claude_model(model) {
+        Some((_, (4, 5))) => &["low", "medium", "high"],
+        Some((_, (4, 6))) => &["low", "medium", "high", "max"],
+        _ => &["low", "medium", "high", "xhigh", "max"],
+    }
+}
+
+/// `output_config` for a requested effort: the level itself where the model
+/// takes it, else its nearest one.
+fn output_effort(model: &str, effort: &str) -> Result<Value, RouterError> {
+    manual_effort_budget(effort)?;
+    Ok(json!({"effort": crate::models::nearest_effort(effort, claude_efforts(model))}))
+}
+
 fn default_anthropic_max_tokens(model: &str, request: &ChatCompletionRequest) -> u64 {
     let reasoning = request.reasoning.as_ref();
     if thinking_off(request) && !always_thinks(model) {
@@ -663,6 +711,10 @@ fn default_anthropic_max_tokens(model: &str, request: &ChatCompletionRequest) ->
                 .unwrap_or(4_096)
                 .saturating_add(1_024)
         };
+    }
+    // Claude 5 and later think unasked, within the same limit.
+    if claude_model(model).is_some_and(|(_, version)| version >= (5, 0)) {
+        return 8_192;
     }
     1_024
 }
@@ -713,6 +765,12 @@ fn apply_anthropic_reasoning(
 
     let mode = thinking_mode(model);
     if let Some(budget) = reasoning.and_then(|value| value.max_tokens) {
+        if claude_model(model).is_some_and(|(_, version)| version >= (4, 7)) {
+            return Err(RouterError::invalid(
+                "this Claude model sets its own thinking budget: ask for a reasoning effort instead",
+                "reasoning.max_tokens",
+            ));
+        }
         validate_manual_budget(budget, max_tokens)?;
         body["thinking"] = json!({"type": "enabled", "budget_tokens": budget});
         if let Some(effort) = effort {
@@ -722,8 +780,7 @@ fn apply_anthropic_reasoning(
                     "reasoning.effort",
                 ));
             }
-            manual_effort_budget(effort)?;
-            body["output_config"] = json!({"effort": effort});
+            body["output_config"] = output_effort(model, effort)?;
         }
         return Ok(());
     }
@@ -731,8 +788,7 @@ fn apply_anthropic_reasoning(
     if mode == AnthropicThinkingMode::Adaptive {
         body["thinking"] = adaptive_thinking(model);
         if let Some(effort) = effort {
-            manual_effort_budget(effort)?;
-            body["output_config"] = json!({"effort": effort});
+            body["output_config"] = output_effort(model, effort)?;
         }
         return Ok(());
     }
@@ -743,7 +799,7 @@ fn apply_anthropic_reasoning(
     if mode == AnthropicThinkingMode::ManualWithEffort
         && let Some(effort) = effort
     {
-        body["output_config"] = json!({"effort": effort});
+        body["output_config"] = output_effort(model, effort)?;
     }
     Ok(())
 }
@@ -764,7 +820,8 @@ fn validate_manual_budget(budget: u64, max_tokens: u64) -> Result<(), RouterErro
     Ok(())
 }
 
-fn anthropic_message(message: &Message) -> Result<Value, RouterError> {
+/// The content of a user message or a tool result, both the user's to Claude.
+fn anthropic_content(message: &Message) -> Result<Vec<Value>, RouterError> {
     if message.role == "tool" {
         let id = message.tool_call_id.as_deref().ok_or_else(|| {
             RouterError::invalid(
@@ -776,8 +833,16 @@ fn anthropic_message(message: &Message) -> Result<Value, RouterError> {
             "type": "tool_result", "tool_use_id": crate::tool_ids::portable(id),
             "content": message_texts(message)?.join("\n")
         })];
+        // The parts' text is joined, so a part's cache marker is the result's.
+        if let Some(MessageContent::Parts(parts)) = &message.content {
+            for part in parts {
+                if let Some(marker) = cache_control(&part.extra, "messages.content")? {
+                    content[0]["cache_control"] = marker.clone();
+                }
+            }
+        }
         apply_message_cache_control(&mut content, message)?;
-        return Ok(json!({"role": "user", "content": content}));
+        return Ok(content);
     }
     if message.role == "function" {
         return Err(RouterError::invalid(
@@ -788,7 +853,7 @@ fn anthropic_message(message: &Message) -> Result<Value, RouterError> {
     // Assistant messages are sent as turns ([`AssistantTurn`]).
     let mut content = content_blocks(message)?;
     apply_message_cache_control(&mut content, message)?;
-    Ok(json!({"role": "user", "content": content}))
+    Ok(content)
 }
 
 /// One assistant turn as Claude wrote it. OpenAI-style clients send a turn's
@@ -837,12 +902,7 @@ impl AssistantTurn {
                     "messages.tool_calls",
                 )
             })?;
-            let input: Value = serde_json::from_str(&function.arguments).map_err(|error| {
-                RouterError::invalid(
-                    format!("tool arguments are not valid JSON: {error}"),
-                    "messages.tool_calls.function.arguments",
-                )
-            })?;
+            let input = crate::tool_arguments::parse(&function.arguments)?;
             blocks.push(
                 json!({"type": "tool_use", "id": crate::tool_ids::portable(&call.id), "name": function.name, "input": input}),
             );
@@ -860,8 +920,12 @@ impl AssistantTurn {
         Ok(())
     }
 
-    fn finish(self) -> Value {
+    /// The turn as a message; `None` when it says nothing, which Claude refuses.
+    fn finish(self) -> Option<Value> {
         let total = self.thinking.len() + self.blocks.len();
+        if total == 0 {
+            return None;
+        }
         let indexes = self
             .thinking
             .iter()
@@ -880,7 +944,7 @@ impl AssistantTurn {
                 .map(|(_, block)| block)
                 .chain(self.blocks)
                 .collect();
-            return json!({"role": "assistant", "content": content});
+            return Some(json!({"role": "assistant", "content": content}));
         };
         let mut thinking = self
             .thinking
@@ -902,7 +966,7 @@ impl AssistantTurn {
             let Some(block) = block else { break };
             content.push(block);
         }
-        json!({"role": "assistant", "content": content})
+        Some(json!({"role": "assistant", "content": content}))
     }
 }
 
@@ -990,10 +1054,13 @@ fn content_blocks(message: &Message) -> Result<Vec<Value>, RouterError> {
 }
 
 fn system_content_blocks(message: &Message) -> Result<Vec<Value>, RouterError> {
+    let blank = |text: &str| text.trim().is_empty();
     match &message.content {
+        Some(MessageContent::Text(text)) if blank(text) => Ok(Vec::new()),
         Some(MessageContent::Text(text)) => Ok(vec![json!({"type": "text", "text": text})]),
         Some(MessageContent::Parts(parts)) => parts
             .iter()
+            .filter(|part| part.kind != "text" || !part.text.as_deref().is_none_or(blank))
             .map(|part| {
                 if part.kind != "text" {
                     return Err(RouterError::invalid(
@@ -1187,10 +1254,6 @@ fn reject_unsupported_parameters(request: &ChatCompletionRequest) -> Result<(), 
         (request.metadata.is_some(), "metadata"),
         (request.user.is_some(), "user"),
         (
-            request.parallel_tool_calls == Some(false) && !request.tools.is_empty(),
-            "parallel_tool_calls",
-        ),
-        (
             request
                 .stream_options
                 .as_ref()
@@ -1289,7 +1352,7 @@ mod tests {
         .unwrap();
         let body = anthropic_request("claude-opus-5-5", &request).unwrap();
         let messages = body["messages"].as_array().unwrap();
-        assert_eq!(messages.len(), 4, "{body}");
+        assert_eq!(messages.len(), 3, "{body}");
         let kinds: Vec<_> = messages[1]["content"]
             .as_array()
             .unwrap()
